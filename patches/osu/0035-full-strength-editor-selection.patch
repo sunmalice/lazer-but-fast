@@ -1,0 +1,382 @@
+From a10bd8ffd744f5b5e0e1b29cab43280e3c6ee0be Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:10:44 +0300
+Subject: [PATCH] Match original selection strength and show slider tail
+ markers across the map
+
+---
+ .../Editor/SelectionOverviewTest.cs           | 22 +++++-
+ .../Blueprints/Sliders/SliderCircleOverlay.cs |  7 +-
+ .../Blueprints/Sliders/SliderEndDragMarker.cs |  4 +-
+ .../Edit/OsuSelectionHandler.cs               | 10 +++
+ .../Edit/SelectionOverview.cs                 | 79 +++++++++++--------
+ 5 files changed, 83 insertions(+), 39 deletions(-)
+
+diff --git a/osu.Game.Rulesets.Osu.Tests/Editor/SelectionOverviewTest.cs b/osu.Game.Rulesets.Osu.Tests/Editor/SelectionOverviewTest.cs
+index bde3370..81a5beb 100644
+--- a/osu.Game.Rulesets.Osu.Tests/Editor/SelectionOverviewTest.cs
++++ b/osu.Game.Rulesets.Osu.Tests/Editor/SelectionOverviewTest.cs
+@@ -7,6 +7,7 @@
+ using osu.Game.Rulesets.Objects.Types;
+ using osu.Game.Rulesets.Osu.Edit;
+ using osu.Game.Rulesets.Osu.Objects;
++using osu.Game.Rulesets.Osu.Skinning.Default;
+ using osu.Game.Rulesets.Osu.UI;
+ using osuTK;
+
+@@ -28,8 +29,6 @@ public void TestAllPositionsAcrossTime(int count)
+
+             var selection = new SelectionOverview.Outlines(objects);
+             Assert.That(selection.Rings, Has.Count.EqualTo(count));
+-            Assert.That(selection.Dense, Is.EqualTo(count == 10000));
+-            Assert.That(selection.Opacity, Is.InRange(float.Epsilon, 1f));
+             Assert.That(selection.Bounds.Left, Is.EqualTo(-32));
+             Assert.That(selection.Bounds.Bottom, Is.EqualTo((count - 1) / 100 * 3 + 32));
+         }
+@@ -66,6 +65,9 @@ public void TestReverseSliderShowsPhysicalEndsAndBend()
+
+             var selection = new SelectionOverview.Outlines([slider]);
+             Assert.That(selection.Rings.Select(q => q.Centre), Is.EquivalentTo(new[] { slider.Position, new Vector2(300, 160) }));
++            var end = selection.EndMarkers.Single();
++            Assert.That(end.Centre.X, Is.GreaterThan(300));
++            Assert.That(end.Centre.Y, Is.GreaterThan(160));
+             Assert.That(selection.Bounds.Top, Is.EqualTo(28));
+             Assert.That(selection.Borders.Any(q => q.AABBFloat.Top < 30), Is.True);
+             Assert.That(selection.Borders.All(q => float.IsFinite(q.Area)), Is.True);
+@@ -92,13 +94,27 @@ public void TestDenseSelectionKeepsSliderBendsAndAdjustedLength()
+             };
+
+             var selection = new SelectionOverview.Outlines(circles.Cast<OsuHitObject>().Append(slider));
+-            Assert.That(selection.Dense, Is.True);
++            var single = new SelectionOverview.Outlines([slider]);
++            Assert.That(selection.EndMarkers, Is.EqualTo(single.EndMarkers));
++            Assert.That(selection.Borders, Is.EqualTo(single.Borders));
++            Assert.That(selection.Borders.First().Height, Is.EqualTo(slider.Radius * DrawableSliderPath.BORDER_PORTION).Within(0.001f));
+             Assert.That(selection.Rings, Has.Count.EqualTo(1002));
+             Assert.That(selection.Rings.Any(r => r.Centre == new Vector2(91, 81)), Is.True);
+             Assert.That(selection.Borders.Any(q => q.AABBFloat.Right >= 123), Is.True);
+             Assert.That(selection.Borders.All(q => float.IsFinite(q.Area)), Is.True);
+         }
+
++        [Test]
++        public void TestOverlappingSpinnerFills()
++        {
++            var selection = new SelectionOverview.Outlines([
++                new Spinner { Position = OsuPlayfield.BASE_SIZE / 2 },
++                new Spinner { Position = OsuPlayfield.BASE_SIZE / 2, StartTime = 5000 }
++            ]);
++
++            Assert.That(selection.Spinners, Has.Count.EqualTo(2));
++        }
++
+         [Test]
+         public void TestSpinnerAndEmptySlider()
+         {
+diff --git a/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderCircleOverlay.cs b/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderCircleOverlay.cs
+index 9c29984..e0a15d6 100644
+--- a/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderCircleOverlay.cs
++++ b/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderCircleOverlay.cs
+@@ -12,6 +12,9 @@ namespace osu.Game.Rulesets.Osu.Edit.Blueprints.Sliders
+ {
+     public partial class SliderCircleOverlay : CompositeDrawable
+     {
++        internal const float END_MARKER_SCALE = 1.2f;
++        internal const float END_MARKER_PADDING = -2.5f;
++
+         public SliderEndDragMarker? EndDragMarker { get; }
+
+         public RectangleF VisibleQuad
+@@ -52,7 +55,7 @@ public SliderCircleOverlay(Slider slider, SliderPosition position)
+                     AutoSizeAxes = Axes.Both,
+                     Anchor = Anchor.CentreLeft,
+                     Origin = Anchor.CentreLeft,
+-                    Padding = new MarginPadding(-2.5f),
++                    Padding = new MarginPadding(END_MARKER_PADDING),
+                     Child = EndDragMarker = new SliderEndDragMarker()
+                 });
+             }
+@@ -71,7 +74,7 @@ protected override void Update()
+             if (endDragMarkerContainer != null)
+             {
+                 endDragMarkerContainer.Position = circle.Position + slider.StackOffset;
+-                endDragMarkerContainer.Scale = CirclePiece.Scale * 1.2f;
++                endDragMarkerContainer.Scale = CirclePiece.Scale * END_MARKER_SCALE;
+                 var diff = slider.Path.PositionAt(1) - slider.Path.PositionAt(0.99f);
+                 endDragMarkerContainer.Rotation = float.RadiansToDegrees(MathF.Atan2(diff.Y, diff.X));
+             }
+diff --git a/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderEndDragMarker.cs b/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderEndDragMarker.cs
+index 9cc5394..d117d9f 100644
+--- a/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderEndDragMarker.cs
++++ b/osu.Game.Rulesets.Osu/Edit/Blueprints/Sliders/SliderEndDragMarker.cs
+@@ -16,6 +16,8 @@ namespace osu.Game.Rulesets.Osu.Edit.Blueprints.Sliders
+ {
+     public partial class SliderEndDragMarker : SmoothPath
+     {
++        internal const float STROKE_RADIUS = 5;
++
+         public Action<DragStartEvent>? StartDrag { get; set; }
+         public Action<DragEvent>? Drag { get; set; }
+         public Action? EndDrag { get; set; }
+@@ -34,7 +36,7 @@ private void load()
+
+             Anchor = Anchor.CentreLeft;
+             Origin = Anchor.CentreLeft;
+-            PathRadius = 5;
++            PathRadius = STROKE_RADIUS;
+             Vertices = path;
+         }
+
+diff --git a/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs b/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs
+index cffcfd8..cfb8970 100644
+--- a/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs
++++ b/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs
+@@ -4,6 +4,7 @@
+ using System.Collections.Generic;
+ using System.Linq;
+ using osu.Framework.Allocation;
++using osu.Framework.Extensions.Color4Extensions;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Primitives;
+@@ -11,6 +12,7 @@
+ using osu.Framework.Input.Events;
+ using osu.Framework.Utils;
+ using osu.Game.Extensions;
++using osu.Game.Graphics;
+ using osu.Game.Graphics.UserInterface;
+ using osu.Game.Rulesets.Edit;
+ using osu.Game.Rulesets.Objects;
+@@ -37,6 +39,14 @@ public partial class OsuSelectionHandler : EditorSelectionHandler
+             Alpha = 0
+         };
+
++        [BackgroundDependencyLoader]
++        private void load(OsuColour colours)
++        {
++            // Start with transparent yellow. Clearing to black darkens the spinner
++            // fill and antialiased edges when this layer is composited a second time.
++            overviewBuffer.BackgroundColour = colours.Yellow.Opacity(0);
++        }
++
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
+diff --git a/osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs b/osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs
+index 1ca1f66..e2d08ea 100644
+--- a/osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs
++++ b/osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs
+@@ -10,6 +10,7 @@
+ using osu.Framework.Graphics.Shaders;
+ using osu.Framework.Graphics.Textures;
+ using osu.Game.Graphics;
++using osu.Game.Rulesets.Osu.Edit.Blueprints.Sliders;
+ using osu.Game.Rulesets.Osu.Objects;
+ using osu.Game.Rulesets.Osu.Skinning.Default;
+ using osu.Game.Rulesets.Osu.UI;
+@@ -22,9 +23,11 @@ namespace osu.Game.Rulesets.Osu.Edit
+     // window need live gameplay drawables, input handlers and individual framebuffers.
+     internal partial class SelectionOverview : Drawable
+     {
++        private const float end_radius = OsuHitObject.OBJECT_RADIUS + SliderEndDragMarker.STROKE_RADIUS;
++
+         private IShader shader = null!;
+         private DisposableTexture ring = null!;
+-        private DisposableTexture thinRing = null!;
++        private DisposableTexture endMarker = null!;
+         private DisposableTexture disc = null!;
+         private Outlines? outlines;
+
+@@ -34,12 +37,12 @@ private void load(ShaderManager shaders, OsuColour colours, IRenderer renderer)
+             shader = shaders.Load(VertexShaderDescriptor.TEXTURE_2, FragmentShaderDescriptor.TEXTURE);
+             Colour = colours.Yellow;
+             ring = createCircle(renderer, RingPiece.DEFAULT_THICKNESS / OsuHitObject.OBJECT_RADIUS);
+-            thinRing = createCircle(renderer, thin_border);
+             disc = createCircle(renderer, 1);
++            endMarker = createCircle(renderer, 2 * SliderEndDragMarker.STROKE_RADIUS / end_radius, true);
+         }
+
+         // Reuse a single antialiased ring across all circle sizes and slider ends.
+-        private static DisposableTexture createCircle(IRenderer renderer, float thickness)
++        private static DisposableTexture createCircle(IRenderer renderer, float thickness, bool semicircle = false)
+         {
+             const int diameter = (int)OsuHitObject.OBJECT_RADIUS * 4;
+             const float radius = diameter / 2f;
+@@ -51,8 +54,15 @@ private static DisposableTexture createCircle(IRenderer renderer, float thicknes
+             {
+                 for (int x = 0; x < diameter; x++)
+                 {
+-                    float d = new Vector2(x + 0.5f - radius, y + 0.5f - radius).Length;
+-                    float coverage = Math.Clamp(Math.Min(radius - d, d - inner) + 0.5f, 0, 1);
++                    var p = new Vector2(x + 0.5f - radius, y + 0.5f - radius);
++                    float d = p.Length;
++                    float edge = Math.Min(radius - d, d - inner);
++
++                    // The drag marker is the right half of a ring with round end caps.
++                    if (semicircle && p.X < 0)
++                        edge = (radius - inner) / 2 - new Vector2(p.X, Math.Abs(p.Y) - (radius + inner) / 2).Length;
++
++                    float coverage = Math.Clamp(edge + 0.5f, 0, 1);
+                     pixels[y * diameter + x] = new Rgba32(255, 255, 255, (byte)(255 * coverage));
+                 }
+             }
+@@ -79,29 +89,27 @@ public void ClearObjects()
+         protected override void Dispose(bool isDisposing)
+         {
+             ring?.Dispose();
+-            thinRing?.Dispose();
++            endMarker?.Dispose();
+             disc?.Dispose();
+             base.Dispose(isDisposing);
+         }
+
+-        private const float thin_border = 2 / OsuHitObject.OBJECT_RADIUS;
+-
+         internal sealed class Outlines
+         {
+             public readonly HashSet<(Vector2 Centre, float Radius)> Rings = new HashSet<(Vector2, float)>();
+             public readonly List<Quad> Borders = new List<Quad>();
+-            public readonly HashSet<Quad> Spinners = new HashSet<Quad>();
++            public readonly List<Quad> EndMarkers = new List<Quad>();
++
++            // Each spinner contributes its own translucent fill, even at the same position.
++            public readonly List<Quad> Spinners = new List<Quad>();
+             public readonly HashSet<Quad> Centres = new HashSet<Quad>();
+             public readonly RectangleF Bounds;
+-            public readonly bool Dense;
+-            public readonly float Opacity;
+
+             public Outlines(IEnumerable<OsuHitObject> items)
+             {
+                 Vector2 min = new Vector2(float.MaxValue);
+                 Vector2 max = new Vector2(float.MinValue);
+
+-                float area = 0;
+                 var sliders = new List<Slider>();
+                 int segmentCount = 0;
+
+@@ -117,7 +125,7 @@ public Outlines(IEnumerable<OsuHitObject> items)
+                         Spinners.Add(circle(position, radius));
+                     }
+                     else
+-                        addRing(position, radius);
++                        Rings.Add((position, radius));
+
+                     include(position, radius);
+
+@@ -130,23 +138,17 @@ public Outlines(IEnumerable<OsuHitObject> items)
+                     if (path.Count == 0)
+                         continue;
+
+-                    addRing(position + path[^1], radius);
++                    var tail = position + path[^1];
++                    Rings.Add((tail, radius));
++                    EndMarkers.Add(markerQuad(slider, tail));
+                     sliders.Add(slider);
+                     segmentCount += path.Count - 1;
+-                    area += 2 * (float)slider.Path.Distance * radius;
+                     foreach (var vertex in path)
+                         include(position + vertex, radius);
+                 }
+
+                 Bounds = new RectangleF(min.X, min.Y, max.X - min.X, max.Y - min.Y);
+
+-                // On dense maps thousands of full-width rings would produce a solid
+-                // yellow rectangle. Keep every outline, adjusting stroke and opacity
+-                // by estimated overlap. Live blueprints always stay at full strength.
+-                float coverage = area / (OsuPlayfield.BASE_SIZE.X * OsuPlayfield.BASE_SIZE.Y);
+-                Dense = coverage * DrawableSliderPath.BORDER_PORTION > 1;
+-                Opacity = 1 / Math.Max(1, coverage * thin_border);
+-
+                 // Reuse a single path scratch buffer and reserve space for both edges.
+                 Borders.EnsureCapacity(segmentCount * 2);
+                 var vertices = new List<Vector2>();
+@@ -157,9 +159,9 @@ public Outlines(IEnumerable<OsuHitObject> items)
+                     var offset = slider.StackedPosition;
+                     for (int i = 0; i < path.Count; i++)
+                     {
+-                        // On fine strokes combine adjacent nearly collinear segments
++                        // Combine adjacent nearly collinear segments
+                         // only when the middle vertex is within 0.2 units of the chord.
+-                        if (Dense && i > 0 && i < path.Count - 1 && (i & 1) != 0)
++                        if (i > 0 && i < path.Count - 1 && (i & 1) != 0)
+                         {
+                             var a = path[i - 1] - path[i];
+                             var b = path[i + 1] - path[i];
+@@ -175,12 +177,6 @@ public Outlines(IEnumerable<OsuHitObject> items)
+                     addEdge(vertices, (float)slider.Radius, -1);
+                 }
+
+-                void addRing(Vector2 centre, float r)
+-                {
+-                    if (Rings.Add((centre, r)))
+-                        area += MathF.Tau * r * r;
+-                }
+-
+                 void include(Vector2 centre, float r)
+                 {
+                     min = Vector2.ComponentMin(min, centre - new Vector2(r));
+@@ -190,6 +186,19 @@ void include(Vector2 centre, float r)
+                 static Quad circle(Vector2 centre, float r) => new Quad(centre.X - r, centre.Y - r, 2 * r, 2 * r);
+             }
+
++            // Match SliderCircleOverlay's orientation and local origin without
++            // allocating an interactive path for every slider outside the playhead.
++            private static Quad markerQuad(Slider slider, Vector2 tail)
++            {
++                var tangent = slider.Path.PositionAt(1) - slider.Path.PositionAt(0.99f);
++                var direction = tangent.LengthSquared > 0 ? tangent / tangent.Length : Vector2.UnitX;
++                float scale = slider.Scale * SliderCircleOverlay.END_MARKER_SCALE;
++                var centre = tail + direction * ((SliderEndDragMarker.STROKE_RADIUS + SliderCircleOverlay.END_MARKER_PADDING) * scale);
++                var x = direction * (end_radius * scale);
++                var y = new Vector2(-x.Y, x.X);
++                return new Quad(centre - x - y, centre + x - y, centre - x + y, centre + x + y);
++            }
++
+             // Walk each side in opposite directions, so an inside corner always
+             // has a positive cross product. Meet the inside edges at their intersection
+             // and sweep a round join around the outside of a sharp control point.
+@@ -256,7 +265,7 @@ private void addEdge(List<Vector2> path, float r, int direction)
+
+             private void strip(Vector2 start, Vector2 end, Vector2 a, Vector2 b)
+             {
+-                float inner = 1 - (Dense ? thin_border : DrawableSliderPath.BORDER_PORTION);
++                const float inner = 1 - DrawableSliderPath.BORDER_PORTION;
+                 Borders.Add(new Quad(start + a, end + b, start + a * inner, end + b * inner));
+             }
+         }
+@@ -268,6 +277,7 @@ private class OverviewDrawNode : DrawNode
+             private new SelectionOverview Source => (SelectionOverview)base.Source;
+             private IShader shader = null!;
+             private Texture ring = null!;
++            private Texture endMarker = null!;
+             private Texture disc = null!;
+             private Outlines? outlines;
+
+@@ -280,7 +290,8 @@ public override void ApplyState()
+             {
+                 base.ApplyState();
+                 shader = Source.shader;
+-                ring = Source.outlines?.Dense == true ? Source.thinRing : Source.ring;
++                ring = Source.ring;
++                endMarker = Source.endMarker;
+                 disc = Source.disc;
+                 outlines = Source.outlines;
+             }
+@@ -301,7 +312,6 @@ protected override void Draw(IRenderer renderer)
+                 foreach (var centre in outlines.Centres)
+                     renderer.DrawQuad(disc, centre * matrix, colour);
+
+-                colour = colour.MultiplyAlpha(outlines.Opacity);
+                 foreach (var border in outlines.Borders)
+                     renderer.DrawQuad(renderer.WhitePixel, border * matrix, colour);
+
+@@ -311,6 +321,9 @@ protected override void Draw(IRenderer renderer)
+                     renderer.DrawQuad(ring, quad * matrix, colour);
+                 }
+
++                foreach (var marker in outlines.EndMarkers)
++                    renderer.DrawQuad(endMarker, marker * matrix, colour);
++
+                 shader.Unbind();
+             }
+         }

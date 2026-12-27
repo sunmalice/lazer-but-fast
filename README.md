@@ -171,6 +171,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0032](patches/osu/0032-audio-alignment.patch) Separate playfield hitsound delay from song timing and report effective offsets.
 - [0033](patches/osu/0033-original-song-buffering.patch) Add an independent song buffering option for gameplay on PipeWire.
 - [0034](patches/osu/0034-editor-selection-outlines.patch) Draw yellow outlines for the entire osu! editor selection, including sliders and spinners outside the current time window.
+- [0035](patches/osu/0035-full-strength-editor-selection.patch) Keep original yellow outline strength on dense maps and draw slider tail markers throughout the selection.
 
 ## Licence and trademark
 
