@@ -70,8 +70,13 @@ int main(int argc, char **argv) {
     assert(hits == 2 && spaced == 1);
     // Two samples triggered at the same instant share the exact song frame.
     clockLead = calibratedLead(64. / hz);
-    assert(std::abs(clockLead - .002) < 1e-10);
-    assert(calibratedLead(256. / hz) == 0);
+    for (int quantum : {64, 128, 256}) {
+        auto cycle = quantum / double(hz);
+        assert(std::abs(calibratedLead(cycle) * hz - 32) < 1e-10);
+        assert(calibratedLead(cycle) <= cycle);
+    }
+    assert(calibratedLead(0) == 0);
+    assert(calibratedLead(16. / hz) == 16. / hz);
     voice(a)->seek(0);
     voice(b)->seek(0);
     voice(a)->pending = voice(b)->pending = true;
@@ -92,8 +97,15 @@ int main(int argc, char **argv) {
     BASS_Mixer_StreamAddChannel(bus, id, 0);
     clockLead = calibratedLead(64. / hz);
     mix(out, 64, 2.);
-    assert(std::abs(track.audible(2.) - 96.) < .001);
-    assert(std::abs(track.audible(2.1) - 96.) < .001); // no runaway on a missed callback
+    assert(std::abs(track.audible(2.) - 32.) < .001);
+    assert(std::abs(track.audible(2.1) - 64.) < .001); // never predict unsubmitted samples
+    // Reading the clock at callback time must use the previous span. The new
+    // block starts one period later and is not yet audible.
+    mix(out, 64, 2. + 64. / hz);
+    assert(std::abs(track.audible(2. + 16. / hz) - 48.) < .001);
+    assert(std::abs(track.audible(2. + 32. / hz) - 64.) < .001);
+    assert(std::abs(track.audible(2. + 48. / hz) - 80.) < .001);
+    assert(std::abs(track.audible(2.1) - 128.) < .001);
     track.seek(0);
     assert(track.audible(2.1) == 0);
     clockLead = 0;

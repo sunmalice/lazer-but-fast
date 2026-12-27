@@ -17,11 +17,13 @@ inline double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// PipeWire loopback at 48 kHz measured a 3 1/3 ms lead of the legacy song clock
-// over the captured song. A 64-frame SDL period leaves ~2 ms to compensate.
-// Limit prediction to half a period beyond the newest written sample.
+// With the same PipeWire graph quantum on both clients, original lazer's
+// captured song trails its native clock by one graph cycle plus ~32 frames
+// (64/128/256-frame runs at 48 kHz). The callback already timestamps the
+// output period and SDL queue. Only the residual belongs in this clock.
+// Never advance beyond a block the mixer actually submitted.
 inline double calibratedLead(double seconds) {
-    return std::clamp(1. / 300 - seconds, 0., 1.5 * seconds);
+    return std::clamp(seconds, 0., 32. / hz);
 }
 inline std::atomic<double> clockLead{0};
 
@@ -30,8 +32,8 @@ inline std::atomic<double> clockLead{0};
 struct Anchor {
     double start = 0, pos = 0, step = 0;
     int count = 0;
-    double position(double t, double prediction = 0) const {
-        return pos + step * std::clamp((t - start) * hz, 0., double(count) + prediction * hz);
+    double position(double t) const {
+        return pos + step * std::clamp((t - start) * hz, 0., double(count));
     }
 };
 
@@ -54,14 +56,11 @@ struct Voice {
 
     double audible(double t) const {
         if (!used || sample) return pos;
-        double lead = clockLead.load(std::memory_order_relaxed);
-        t += lead;
+        t += clockLead.load(std::memory_order_relaxed);
         for (unsigned n = 1; n <= used; ++n) {
             const auto &a = history[(head - n) % history.size()];
-            if (t >= a.start || n == used) {
-                double predict = n == 1 && !ended ? lead / 3 : 0.;
-                return std::clamp(a.position(t, predict), 0., double(clip->frames()));
-            }
+            if (t >= a.start || n == used)
+                return std::clamp(a.position(t), 0., double(clip->frames()));
         }
         return pos;
     }

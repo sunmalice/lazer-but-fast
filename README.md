@@ -165,6 +165,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0028](patches/osu/0028-schedule-gameplay-samples.patch) Carry gameplay step timestamps to the mixer for sounds triggered during updates.
 - [0029](patches/osu/0029-prepare-first-hit.patch) Prepare the first-hit code path during load, queue audio before skin animations and log grouped hit errors.
 - [0030](patches/osu/0030-editor-clipboard-and-overview.patch) Copy authored hit objects directly and retain selection bounds and markers across the map.
+- [0031](patches/osu/0031-restore-song-clock-recovery.patch) Use the original song clock recovery curve alongside timestamped input and SDL sample scheduling.
 
 ## Licence and trademark
 

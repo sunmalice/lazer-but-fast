@@ -1,0 +1,27 @@
+From 390cf439e7ba3ebdd801cb1c8d42372419132dc0 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:38:02 +0300
+Subject: [PATCH] Match original lazer's song interpolation without changing
+ input timestamps
+
+---
+ osu.Game/Beatmaps/FramedBeatmapClock.cs | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/osu.Game/Beatmaps/FramedBeatmapClock.cs b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+index 5e51c27..81e0f43 100644
+--- a/osu.Game/Beatmaps/FramedBeatmapClock.cs
++++ b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+@@ -95,9 +95,9 @@ public FramedBeatmapClock(bool applyOffsets, bool requireDecoupling, IClock? sou
+             // high precision times (on windows there's generally only 5-10ms reporting intervals, as an example).
+             interpolatedTrack = new InterpolatingFramedClock(decoupledTrack)
+             {
+-                // Smooth small output-queue fluctuations without changing the actual track rate.
+-                DriftRecoveryHalfLife = RuntimeInfo.OS == RuntimeInfo.Platform.Linux ? 45 : 80,
+-                MaximumRateCorrection = RuntimeInfo.OS == RuntimeInfo.Platform.Linux ? 0.01 : double.PositiveInfinity,
++                // Match original lazer's song interpolation, including recovery
++                // after a delayed audio callback. Live inputs keep their own timestamps.
++                DriftRecoveryHalfLife = 80,
+             };
+
+             if (applyOffsets)

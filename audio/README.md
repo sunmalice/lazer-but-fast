@@ -8,7 +8,9 @@ The ppy.ManagedBass assemblies remain for binary compatibility with the game's c
 
 SDL requests stereo float output at 48 kHz, with 64 frames on PipeWire and 128 elsewhere. The driver may choose another period. If playback crackles, try `SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128` for one launch. The active SDL audio thread checks for newly queued channels at up to 2,000 Hz.
 
-PipeWire uses a small clock lead calibrated against the previous BASS client. With 64-frame periods, that lead is 2 ms relative to the estimated playout clock. Its prediction is bounded to half a period beyond the latest mixed block. Seeks reset the timing history. Set `OSU_SDL_AUDIO_TIMING=raw` to disable the lead and use the earliest available sample. Other drivers use raw timing.
+For PipeWire, the song clock uses the actual output period, queued audio and the original client's measured residual lead of about 32 frames at 48 kHz (0.67 ms), capped at one period. The clock stops at the last submitted frame if a callback is late. Seeks start a new timeline. Set `OSU_SDL_AUDIO_TIMING=raw` to disable the residual lead. Other drivers use raw timing.
+
+For a comparable measurement, run both clients at the same PipeWire graph quantum. A monitor requesting a smaller buffer can change the graph. Original lazer with BASS 2.4.18.3 measured about 2.0 ms, 3.3 ms and 6.0 ms from native position to the output marker at 64, 128 and 256 frames respectively. This is a local software calibration. Device and display timing can still differ.
 
 Live hitsounds use the original input capture time when available. Gameplay updates use the simulation timestamp for ticks, tails and replays when it can be mapped to a recent clock reading. The mixer targets the corresponding song frame in the next writable buffer. Late requests start at the first available frame, preserving their relative spacing within the buffer. This changes neither hit windows nor scoring. Physical output still depends on the device, load and audio route. The client cannot recover a missed deadline or remove silence baked into a sample.
 

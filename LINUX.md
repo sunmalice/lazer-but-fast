@@ -6,7 +6,7 @@ This fork adds a per-process preference for the SDL_GPU Vulkan renderer. It work
 
 Select **Settings → Graphics → Frame limiter → Uncapped**. The frame limiter shortcut includes the new option. Multithreaded input stays at its normal rate and the window can present multiple frames between input ticks. A zero draw or update limit in the diagnostics means throttling is disabled. Background limits still apply. Uncapping increases CPU and GPU load and power consumption.
 
-**Use timestamped gameplay input** preserves fractions of a millisecond on the live path. The stable input queue still respects event order and clock discontinuities. The legacy score encoder continues to store integer milliseconds, so exported legacy replays may lose sub-millisecond precision. The Linux song clock gradually corrects small drift by up to 1% of the current rate. Seeks still resynchronise directly.
+**Use timestamped gameplay input** preserves fractions of a millisecond on the live path. The stable input queue still respects event order and clock discontinuities. The legacy score encoder continues to store integer milliseconds, so exported legacy replays may lose sub-millisecond precision. Song interpolation uses original lazer's 80 ms recovery half-life without a separate Linux correction cap. Seeks still resynchronise directly.
 
 The custom package includes an experimental [SDL3 and FFmpeg backend](audio/README.md) with output latency estimation and hitsound scheduling. Look for `Audio output initialised SDL3/FFmpeg` in the runtime log and `[AudioTiming]` next to the frame summaries. The estimated latency is not a hardware loopback measurement.
 
