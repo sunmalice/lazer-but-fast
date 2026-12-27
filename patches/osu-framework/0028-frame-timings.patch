@@ -1,0 +1,583 @@
+From 565de2a8c2c5fe2c7ec6211cad08c1bee5348a54 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:57:58 +0300
+Subject: [PATCH] Log opt-in SDL_GPU frame and wait timings every two seconds
+
+Separate completed updates, recorded draws and submitted frames. Measure worker waits, window-thread handoff, swapchain acquisition, encoding, submission and retry counts. Report frame interval percentiles and GC pauses without per-frame logging.
+---
+ .../Graphics/FrameTimingsTest.cs              |  98 ++++++++
+ .../Graphics/SdlGpu/SdlGpuRenderer.cs         |  16 ++
+ osu.Framework/Platform/GameHost.cs            |  44 ++++
+ osu.Framework/Statistics/FrameTimings.cs      | 221 ++++++++++++++++++
+ 4 files changed, 379 insertions(+)
+ create mode 100644 osu.Framework.Tests/Graphics/FrameTimingsTest.cs
+ create mode 100644 osu.Framework/Statistics/FrameTimings.cs
+
+diff --git a/osu.Framework.Tests/Graphics/FrameTimingsTest.cs b/osu.Framework.Tests/Graphics/FrameTimingsTest.cs
+new file mode 100644
+index 0000000..72ad4c6
+--- /dev/null
++++ b/osu.Framework.Tests/Graphics/FrameTimingsTest.cs
+@@ -0,0 +1,98 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System.Diagnostics;
++using NUnit.Framework;
++using osu.Framework.Statistics;
++
++namespace osu.Framework.Tests.Graphics
++{
++    [TestFixture]
++    public class FrameTimingsTest
++    {
++        private static long ticks(double ms) => (long)(ms * Stopwatch.Frequency / 1000);
++
++        [Test]
++        [SetCulture("de-DE")]
++        public void TestSeparateRatesAndOneHandoffPerFrame()
++        {
++            var timings = new FrameTimings(0);
++            for (int i = 1; i <= 2000; i++)
++            {
++                timings.RecordUpdate(ticks(0.35), 0.65);
++                Assert.That(timings.WindowTick(i <= 1500, ticks(i)), Is.EqualTo(i == 2000));
++            }
++
++            for (int i = 1; i <= 800; i++)
++            {
++                long t = ticks(i * 2.5);
++                timings.MarkReady(t - ticks(1.0));
++                timings.BeginAttempt(t - ticks(0.8));
++                timings.BeginAttempt(t - ticks(0.7));
++                timings.Submitted(t - ticks(0.6), t - ticks(0.5), t - ticks(0.1), t, 80);
++                timings.RecordDraw(ticks(0.2), ticks(0.8), ticks(0.5), ticks(1.0), 0);
++            }
++
++            string report = timings.TakeReport(ticks(2000));
++            foreach (string field in new[]
++                     {
++                         "active_pct=75", "window_hz=1000.0", "update_hz=1000.0", "draw_hz=400.0", "submit_hz=400.0",
++                         "frame_ms=2.500", "p95_ms=2.50", "p99_ms=2.50", "update_ms=0.350", "wait_update_ms=0.200",
++                         "record_ms=0.800", "wait_fence_ms=0.500", "wait_window_ms=1.000", "handoff_ms=0.200",
++                         "acquire_ms=0.100", "encode_ms=0.400", "submit_ms=0.100", "cmds=80.0"
++                     })
++                Assert.That(report, Does.Contain(field));
++        }
++
++        [Test]
++        public void TestRetriesAndResetWithoutSubmittedFrames()
++        {
++            var timings = new FrameTimings(0);
++            timings.RecordMiss(ticks(10));
++            timings.QueueFull();
++            timings.NoImage();
++            timings.AcquireFailed();
++            timings.Hidden();
++            timings.RetrySleep(ticks(2));
++            timings.PacingSleep(ticks(1));
++            timings.WindowTick(false, ticks(2000));
++            string report = timings.TakeReport(ticks(2000));
++            foreach (string field in new[]
++                     {
++                         "no_update=1", "miss_wait_total_ms=10.00", "queue_full=1", "no_image=1", "acquire_errors=1",
++                         "hidden=1", "retry_sleep_total_ms=2.00", "pacing_sleep_total_ms=1.00", "submit_hz=0.0"
++                     })
++                Assert.That(report, Does.Contain(field));
++
++            Assert.That(report, Does.Not.Contain("NaN").And.Not.Contain("Infinity"));
++            Assert.That(timings.WindowTick(true, ticks(3999)), Is.False);
++            Assert.That(timings.WindowTick(true, ticks(4000)), Is.True);
++            string next = timings.TakeReport(ticks(4000));
++            Assert.That(next, Does.Contain("no_update=0").And.Contain("queue_full=0").And.Contain("no_image=0"));
++            Assert.That(next, Does.Contain("active_pct=100").And.Contain("retry_sleep_total_ms=0.00"));
++        }
++
++        [Test]
++        public void TestLongFrameAndGapAcrossBoundary()
++        {
++            var timings = new FrameTimings(0);
++            for (int i = 1; i <= 100; i++)
++            {
++                long t = ticks(1780 + i);
++                timings.Submitted(t, t, t, t, 1);
++            }
++
++            long end = ticks(2000);
++            timings.Submitted(end, end, end, end, 1);
++            timings.WindowTick(true, end);
++            string report = timings.TakeReport(end);
++            Assert.That(report, Does.Contain("p99_ms=1.00").And.Contain("max_ms=120.00"));
++
++            long first = end + ticks(4.01);
++            timings.Submitted(first, first, first, first, 1);
++            timings.WindowTick(true, end * 2);
++            string next = timings.TakeReport(end * 2);
++            Assert.That(next, Does.Contain("p99_ms=4.01").And.Contain("max_ms=4.01"));
++        }
++    }
++}
+diff --git a/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
+index e461888..e273158 100644
+--- a/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
++++ b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
+@@ -3,6 +3,7 @@
+
+ using System;
+ using System.Collections.Generic;
++using System.Diagnostics;
+ using System.IO;
+ using System.Runtime.CompilerServices;
+ using System.Runtime.InteropServices;
+@@ -15,6 +16,7 @@
+ using osu.Framework.Logging;
+ using osu.Framework.Platform;
+ using osu.Framework.Platform.SDL3;
++using osu.Framework.Statistics;
+ using osuTK;
+ using osuTK.Graphics;
+ using SDL;
+@@ -65,6 +67,9 @@ internal sealed unsafe class SdlGpuRenderer : Renderer, IDisposable
+         private bool supportsImmediatePresent;
+         private bool supportsMailboxPresent;
+         private bool preferImmediate;
++        internal FrameTimings? Timings { get; set; }
++        internal SDL_GPUPresentMode PresentMode { get; private set; } = SDL_GPUPresentMode.Vsync;
++        internal int FrameLimit => effectiveFrameLimit;
+         private volatile bool verticalSync = true;
+         private volatile bool swapchainParamsDirty;
+         private uint allowedFramesInFlight = 2;
+@@ -585,6 +590,7 @@ private void applySwapchainParameters()
+             if (selected == null)
+                 throw new InvalidOperationException($"SDL_SetGPUSwapchainParameters failed: {SDL_GetError()}");
+
++            PresentMode = selected.Value;
+             Logger.Log($"SDL_GPU present mode: {selected}");
+
+             bool trySet(SDL_GPUPresentMode mode)
+@@ -1770,7 +1776,10 @@ protected internal override bool TrySwapBuffers()
+             reclaimCompletedFences();
+
+             if (inFlightCount >= effectiveFrameLimit)
++            {
++                Timings?.QueueFull();
+                 return false;
++            }
+
+             if (swapchainParamsDirty)
+             {
+@@ -1782,8 +1791,10 @@ protected internal override bool TrySwapBuffers()
+             IntPtr swapchainTex = IntPtr.Zero;
+             uint swapW = 0, swapH = 0;
+
++            long acquireStart = Timings == null ? 0 : Stopwatch.GetTimestamp();
+             if (SdlGpuNative.SDL_AcquireGPUSwapchainTexture(cmd, sdlWindow, &swapchainTex, &swapW, &swapH) == 0)
+             {
++                Timings?.AcquireFailed();
+                 Logger.Log($"SDL_AcquireGPUSwapchainTexture failed: {SDL_GetError()}", level: LogLevel.Error);
+                 SdlGpuNative.SDL_CancelGPUCommandBuffer(cmd);
+                 if (pendingTexUploadCount > 0 || pendingMipmapCount > 0)
+@@ -1802,6 +1813,7 @@ protected internal override bool TrySwapBuffers()
+
+                 if ((flags & (SDL_WindowFlags.SDL_WINDOW_MINIMIZED | SDL_WindowFlags.SDL_WINDOW_HIDDEN)) != 0 || pixelW <= 0 || pixelH <= 0)
+                 {
++                    Timings?.Hidden();
+                     // Preserve already-dequeued texture uploads and offscreen passes while hidden (including first frame on Windows) or minimized.
+                     if (pendingTexUploadCount > 0 || pendingMipmapCount > 0)
+                         submitTextureUploadsAndMipmaps();
+@@ -1825,9 +1837,11 @@ protected internal override bool TrySwapBuffers()
+                     return true;
+                 }
+
++                Timings?.NoImage();
+                 return false;
+             }
+
++            long encodeStart = Timings == null ? 0 : Stopwatch.GetTimestamp();
+             try
+             {
+                 if (pendingTexUploadCount > 0 || pendingMipmapCount > 0)
+@@ -1844,8 +1858,10 @@ protected internal override bool TrySwapBuffers()
+             finally
+             {
+                 // SDL forbids cancelling a command buffer after acquiring its swapchain texture.
++                long submitStart = Timings == null ? 0 : Stopwatch.GetTimestamp();
+                 IntPtr fence = submitAndAcquireFence(cmd);
+                 trackInFlightFence(fence);
++                Timings?.Submitted(acquireStart, encodeStart, submitStart, Stopwatch.GetTimestamp(), drawCmdCount);
+             }
+
+             trimIdleTexUploadChunks();
+diff --git a/osu.Framework/Platform/GameHost.cs b/osu.Framework/Platform/GameHost.cs
+index f9b5a49..6629e25 100644
+--- a/osu.Framework/Platform/GameHost.cs
++++ b/osu.Framework/Platform/GameHost.cs
+@@ -456,11 +456,13 @@ protected virtual void OnExited()
+         internal Container Root { get; private set; }
+
+         private ulong frameCount;
++        private FrameTimings frameTimings;
+
+         protected virtual void UpdateFrame()
+         {
+             if (Root == null) return;
+
++            long updateStart = frameTimings == null ? 0 : Stopwatch.GetTimestamp();
+             frameCount++;
+
+             if (Window == null)
+@@ -481,6 +483,8 @@ protected virtual void UpdateFrame()
+
+             using (var buffer = drawRoots.GetForWrite())
+                 buffer.Object = Root.GenerateDrawNodeSubtree(frameCount, buffer.Index, false);
++
++            frameTimings?.RecordUpdate(Stopwatch.GetTimestamp() - updateStart, UpdateThread.Clock.TimeSlept);
+         }
+
+         // SDL requires swapchain acquisition and submission on the window thread.
+@@ -502,13 +506,18 @@ protected virtual void DrawFrame()
+             if (Window.WindowState == WindowState.Minimised || !framePresented.IsSet)
+                 return;
+
++            long drawStart = frameTimings == null ? 0 : Stopwatch.GetTimestamp();
+             TripleBuffer<DrawNode>.Buffer buffer;
+
+             using (drawMonitor.BeginCollecting(PerformanceCollectionType.Sleep))
+                 buffer = drawRoots.GetForRead(IsActive.Value ? TripleBuffer<DrawNode>.DEFAULT_READ_TIMEOUT : 0);
+
++            long recordStart = frameTimings == null ? 0 : Stopwatch.GetTimestamp();
+             if (buffer == null)
++            {
++                frameTimings?.RecordMiss(recordStart - drawStart);
+                 return;
++            }
+
+             Debug.Assert(buffer.Object != null);
+
+@@ -551,6 +560,7 @@ protected virtual void DrawFrame()
+                 buffer.Dispose();
+             }
+
++            long recordEnd = frameTimings == null ? 0 : Stopwatch.GetTimestamp();
+             using (drawMonitor.BeginCollecting(PerformanceCollectionType.SwapBuffer))
+             {
+                 if (DrawThread.Thread == null)
+@@ -565,6 +575,8 @@ protected virtual void DrawFrame()
+                         presentedThisWindowUpdate = true;
+                     }
+
++                    frameTimings?.RecordDraw(recordStart - drawStart, recordEnd - recordStart, 0,
++                                             Stopwatch.GetTimestamp() - recordEnd, DrawThread.Clock.TimeSlept);
+                     return;
+                 }
+
+@@ -572,6 +584,8 @@ protected virtual void DrawFrame()
+                     return;
+
+                 framePresented.Reset();
++                long readyAt = frameTimings == null ? 0 : Stopwatch.GetTimestamp();
++                frameTimings?.MarkReady(readyAt);
+                 frameReady.Set();
+
+                 long waitStart = Stopwatch.GetTimestamp();
+@@ -587,6 +601,9 @@ protected virtual void DrawFrame()
+                     }
+                 }
+
++                frameTimings?.RecordDraw(recordStart - drawStart, recordEnd - recordStart, readyAt - recordEnd,
++                                         Stopwatch.GetTimestamp() - readyAt, DrawThread.Clock.TimeSlept);
++
+                 if (loggedWaitStall)
+                     Logger.Log($"Window thread resumed frame presentation after {Stopwatch.GetElapsedTime(waitStart).TotalSeconds:0.00}s.", level: LogLevel.Important);
+             }
+@@ -648,6 +665,7 @@ private bool presentPendingFrame()
+
+             try
+             {
++                frameTimings?.BeginAttempt(Stopwatch.GetTimestamp());
+                 presented = presentFrame();
+             }
+             catch
+@@ -708,7 +726,9 @@ private bool waitForInputTickOrPresent(TimeSpan duration)
+                             return true;
+                     }
+
++                    long retryStart = frameTimings == null ? 0 : Stopwatch.GetTimestamp();
+                     Thread.Sleep(1);
++                    frameTimings?.RetrySleep(Stopwatch.GetTimestamp() - retryStart);
+                     return true;
+                 }
+
+@@ -728,7 +748,11 @@ private bool waitForInputTickOrPresent(TimeSpan duration)
+                 if (canPresent)
+                     frameReady.Wait(waitMs);
+                 else
++                {
++                    long sleepStart = frameTimings == null ? 0 : Stopwatch.GetTimestamp();
+                     Thread.Sleep(waitMs);
++                    frameTimings?.PacingSleep(Stopwatch.GetTimestamp() - sleepStart);
++                }
+             }
+         }
+
+@@ -919,6 +943,12 @@ public void Run(Game game)
+                 // Prepare renderer (requires config).
+                 Dependencies.CacheAs(Renderer);
+
++                if (Renderer is SdlGpuRenderer gpu && Environment.GetEnvironmentVariable("OSU_FRAME_TIMINGS") == "1")
++                {
++                    frameTimings = gpu.Timings = new FrameTimings(Stopwatch.GetTimestamp());
++                    Logger.Log("FrameTiming enabled: look for [FrameTiming] summaries in the performance log every 2 seconds.");
++                }
++
+                 RendererInfo = $"{Renderer.GetType().ReadableName().Replace("Renderer", "")} / {(Window?.GraphicsSurface.Type.ToString() ?? "headless")}";
+
+                 RegisterThread(DrawThread = new DrawThread(DrawFrame)
+@@ -1223,6 +1253,20 @@ private void windowUpdate()
+             if (!swapDeferred && (AllowBenchmarkUnlimitedFrames || !presentedThisWindowUpdate) && frameReady.IsSet)
+                 presentPendingFrame();
+
++            if (frameTimings != null)
++            {
++                long now = Stopwatch.GetTimestamp();
++                if (frameTimings.WindowTick(IsActive.Value, now))
++                {
++                    var gpu = (SdlGpuRenderer)Renderer;
++                    string config = string.Create(CultureInfo.InvariantCulture,
++                        $"[FrameTiming] mode={gpu.PresentMode} sync={frameSyncMode.Value} threads={executionMode.Value} frames_in_flight={gpu.FrameLimit} " +
++                        $"update_limit={UpdateThread.Clock.MaximumUpdateHz:F0} draw_limit={DrawThread.Clock.MaximumUpdateHz:F0} input_limit={InputThread.Clock.MaximumUpdateHz:F0} " +
++                        $"refresh_hz={Window.CurrentDisplayMode.Value.RefreshRate:F2} size={Window.ClientSize.Width}x{Window.ClientSize.Height}");
++                    Logger.Log($"{config} {frameTimings.TakeReport(now)}", LoggingTarget.Performance, outputToListeners: false);
++                }
++            }
++
+             inputPerformanceCollectionPeriod = inputMonitor.BeginCollecting(PerformanceCollectionType.WndProc);
+         }
+
+diff --git a/osu.Framework/Statistics/FrameTimings.cs b/osu.Framework/Statistics/FrameTimings.cs
+new file mode 100644
+index 0000000..03ad4d0
+--- /dev/null
++++ b/osu.Framework/Statistics/FrameTimings.cs
+@@ -0,0 +1,221 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Diagnostics;
++using System.Globalization;
++using System.Threading;
++
++namespace osu.Framework.Statistics
++{
++    /// <summary>
++    /// Optional wall-clock measurements. The window thread owns the report, swapchain
++    /// counters and histogram. Each worker writes only its own small accumulator.
++    /// </summary>
++    internal sealed class FrameTimings
++    {
++        private static readonly double ms_per_tick = 1000.0 / Stopwatch.Frequency;
++        private readonly Lock updateLock = new Lock();
++        private readonly Lock drawLock = new Lock();
++
++        private struct UpdateStats
++        {
++            public int Count;
++            public long Work;
++            public double SleepMs;
++        }
++
++        private struct DrawStats
++        {
++            public int Count;
++            public int Misses;
++            public long MissWait;
++            public long ForUpdate;
++            public long Record;
++            public long ForFence;
++            public long ForWindow;
++            public double SleepMs;
++        }
++
++        private UpdateStats update;
++        private DrawStats draw;
++
++        public void RecordUpdate(long ticks, double sleepMs)
++        {
++            lock (updateLock)
++            {
++                update.Count++;
++                update.Work += ticks;
++                update.SleepMs += sleepMs;
++            }
++        }
++
++        public void RecordMiss(long waitTicks)
++        {
++            lock (drawLock)
++            {
++                draw.Misses++;
++                draw.MissWait += waitTicks;
++            }
++        }
++
++        public void RecordDraw(long forUpdate, long record, long forFence, long forWindow, double sleepMs)
++        {
++            lock (drawLock)
++            {
++                draw.Count++;
++                draw.ForUpdate += forUpdate;
++                draw.Record += record;
++                draw.ForFence += forFence;
++                draw.ForWindow += forWindow;
++                draw.SleepMs += sleepMs;
++            }
++        }
++
++        // Published with frameReady.Set(). Only the first window attempt consumes it.
++        private long readyAt;
++
++        public void MarkReady(long timestamp) => readyAt = timestamp;
++
++        public void BeginAttempt(long timestamp)
++        {
++            if (readyAt == 0)
++                return;
++
++            window.Handoffs++;
++            window.HandoffTicks += timestamp - readyAt;
++            readyAt = 0;
++        }
++
++        private struct WindowStats
++        {
++            public int Ticks;
++            public int ActiveTicks;
++            public int Handoffs;
++            public long HandoffTicks;
++            public int Submitted;
++            public long Acquire;
++            public long Encode;
++            public long Submit;
++            public long Commands;
++            public int Full;
++            public int NoImage;
++            public int AcquireErrors;
++            public int Hidden;
++            public long RetrySleep;
++            public long PacingSleep;
++            public int Gaps;
++            public long MaxGap;
++        }
++
++        private WindowStats window;
++        private long lastSubmit;
++        private long started;
++
++        public FrameTimings(long started)
++        {
++            this.started = started;
++        }
++
++        private TimeSpan previousPause = GC.GetTotalPauseDuration();
++
++        // 0.05 ms upper bounds up to 100 ms. Keep the actual maximum separately.
++        private const int bins_per_ms = 20;
++        private readonly int[] gaps = new int[100 * bins_per_ms + 1];
++
++        public void QueueFull() => window.Full++;
++        public void NoImage() => window.NoImage++;
++        public void AcquireFailed() => window.AcquireErrors++;
++        public void Hidden() => window.Hidden++;
++        public void RetrySleep(long ticks) => window.RetrySleep += ticks;
++        public void PacingSleep(long ticks) => window.PacingSleep += ticks;
++
++        public void Submitted(long acquireAt, long encodeAt, long submitAt, long completedAt, int commands)
++        {
++            window.Submitted++;
++            window.Acquire += encodeAt - acquireAt;
++            window.Encode += submitAt - encodeAt;
++            window.Submit += completedAt - submitAt;
++            window.Commands += commands;
++
++            if (lastSubmit != 0)
++            {
++                long gap = completedAt - lastSubmit;
++                window.Gaps++;
++                window.MaxGap = Math.Max(window.MaxGap, gap);
++                int bin = (int)Math.Min(gaps.Length - 1, Math.Ceiling(gap * ms_per_tick * bins_per_ms));
++                gaps[bin]++;
++            }
++
++            lastSubmit = completedAt;
++        }
++
++        private double percentile(double fraction)
++        {
++            if (window.Gaps == 0)
++                return 0;
++
++            int rank = (int)Math.Ceiling(window.Gaps * fraction);
++            for (int i = 0; i < gaps.Length; i++)
++            {
++                rank -= gaps[i];
++                if (rank <= 0)
++                    return Math.Min(window.MaxGap * ms_per_tick, (double)i / bins_per_ms);
++            }
++
++            return 0;
++        }
++
++        public bool WindowTick(bool active, long now)
++        {
++            window.Ticks++;
++            if (active)
++                window.ActiveTicks++;
++
++            return now - started >= 2 * Stopwatch.Frequency;
++        }
++
++        // Called only at a reporting boundary. Never hold a worker lock while formatting or logging.
++        public string TakeReport(long now)
++        {
++            UpdateStats u;
++            DrawStats d;
++            lock (updateLock)
++            {
++                u = update;
++                update = default;
++            }
++
++            lock (drawLock)
++            {
++                d = draw;
++                draw = default;
++            }
++
++            double seconds = (double)(now - started) / Stopwatch.Frequency;
++            started = now;
++            var pause = GC.GetTotalPauseDuration();
++            double pauseMs = (pause - previousPause).TotalMilliseconds;
++            previousPause = pause;
++            var w = window;
++
++            double um = ms_per_tick / Math.Max(1, u.Count);
++            double dm = ms_per_tick / Math.Max(1, d.Count);
++            double sm = ms_per_tick / Math.Max(1, w.Submitted);
++            double interval = w.Submitted == 0 ? 0 : seconds * 1000 / w.Submitted;
++
++            string result = string.Create(CultureInfo.InvariantCulture,
++                $"span_s={seconds:F3} active_pct={100.0 * w.ActiveTicks / Math.Max(1, w.Ticks):F0} update_hz={u.Count / seconds:F1} draw_hz={d.Count / seconds:F1} window_hz={w.Ticks / seconds:F1} submit_hz={w.Submitted / seconds:F1} " +
++                $"frame_ms={interval:F3} p95_ms={percentile(0.95):F2} p99_ms={percentile(0.99):F2} max_ms={w.MaxGap * ms_per_tick:F2} " +
++                $"update_ms={u.Work * um:F3} update_sleep_ms={u.SleepMs / Math.Max(1, u.Count):F3} " +
++                $"wait_update_ms={d.ForUpdate * dm:F3} record_ms={d.Record * dm:F3} wait_fence_ms={d.ForFence * dm:F3} wait_window_ms={d.ForWindow * dm:F3} draw_sleep_ms={d.SleepMs / Math.Max(1, d.Count):F3} " +
++                $"handoff_ms={w.HandoffTicks * ms_per_tick / Math.Max(1, w.Handoffs):F3} acquire_ms={w.Acquire * sm:F3} encode_ms={w.Encode * sm:F3} submit_ms={w.Submit * sm:F3} cmds={w.Commands / (double)Math.Max(1, w.Submitted):F1} " +
++                $"no_update={d.Misses} miss_wait_total_ms={d.MissWait * ms_per_tick:F2} queue_full={w.Full} no_image={w.NoImage} acquire_errors={w.AcquireErrors} hidden={w.Hidden} " +
++                $"retry_sleep_total_ms={w.RetrySleep * ms_per_tick:F2} pacing_sleep_total_ms={w.PacingSleep * ms_per_tick:F2} gc_pause_total_ms={pauseMs:F2}");
++
++            window = default;
++            Array.Clear(gaps);
++            return result;
++        }
++    }
++}

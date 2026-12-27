@@ -2,8 +2,8 @@
 # Package the patched osu.Framework with the matching upstream Linux x86_64 client.
 set -euo pipefail
 
-if [[ $# != 3 ]]; then
-    echo "Usage: $0 UPSTREAM.AppImage FRAMEWORK_RELEASE_DIR OUTPUT.AppImage" >&2
+if [[ $# != 3 && ! ( $# == 4 && $4 == --diagnostics ) ]]; then
+    echo "Usage: $0 UPSTREAM.AppImage FRAMEWORK_RELEASE_DIR OUTPUT.AppImage [--diagnostics]" >&2
     exit 2
 fi
 
@@ -35,7 +35,13 @@ done
 # Supply a per-launch default. Explicit values from the caller take precedence.
 sed -i '/^export OSU_EXTERNAL_UPDATE_PROVIDER=1$/a export OSU_SDLGPU_PRESENT_MODE="${OSU_SDLGPU_PRESENT_MODE:-immediate}"' "$root/AppRun"
 grep -q '^export OSU_SDLGPU_PRESENT_MODE=' "$root/AppRun"
-sed -i 's/^Name=.*/Name=lazer-but-fast (Immediate)/' "$root/lazer-but-fast.desktop"
+if [[ ${4:-} == --diagnostics ]]; then
+    sed -i '/^export OSU_EXTERNAL_UPDATE_PROVIDER=1$/a export OSU_FRAME_TIMINGS="${OSU_FRAME_TIMINGS:-1}"' "$root/AppRun"
+    grep -q '^export OSU_FRAME_TIMINGS=' "$root/AppRun"
+    sed -i 's/^Name=.*/Name=lazer-but-fast (Immediate, diagnostics)/' "$root/lazer-but-fast.desktop"
+else
+    sed -i 's/^Name=.*/Name=lazer-but-fast (Immediate)/' "$root/lazer-but-fast.desktop"
+fi
 
 head -c "$offset" "$base" > "$tmp/build.AppImage"
 mksquashfs "$root" "$tmp/payload" -noappend -no-progress -all-root -no-xattrs -comp zstd -Xcompression-level 6 -b 131072

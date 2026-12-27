@@ -120,6 +120,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0025](patches/osu-framework/0025-bulk-textured-quad-rendering.patch) Add `TexturedQuad2D` and `IRenderer.DrawTexturedQuads` for submitting contiguous runs of screen-space quads sharing a texture, shader, and blend state, with an `SdlGpuRenderer` fast path using 8 MiB vertex chunks and 32-quad stack-staged tiles copied sequentially into mapped transfer memory.
 - [0026](patches/osu-framework/0026-timestamped-input-events.patch) Capture hardware event timestamps in SDL3 (converting `SDL_GetTicksNS` to `Stopwatch` ticks), SDL2, `WindowsMouseHandler`, and all `InputHandler` queues with atomic monotonic clamping, propagate `Timestamp` through `InputState`, `UIEvent`, `InputManager`, and `PassThroughInputManager`, and drain pending events across handlers in chronological order when `UseTimestampedInput` is enabled.
 - [0027](patches/osu-framework/0027-linux-present-mode.patch) Allow a per-launch Linux presentation preference, fall back to supported modes, and log the mode SDL accepted.
+- [0028](patches/osu-framework/0028-frame-timings.patch) Log optional two-second summaries of game updates, drawing, GPU waits, window scheduling and SDL submission. See [frame timing diagnostics](LINUX.md#frame-timing-diagnostics).
 
 ### SDL
 
