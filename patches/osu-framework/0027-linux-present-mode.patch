@@ -1,0 +1,215 @@
+From 14bc5030232c01fe8178e2c2a96a35c6727db333 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:42:33 +0300
+Subject: [PATCH] SDL_GPU: allow choosing Immediate or Mailbox on Linux
+
+Read OSU_SDLGPU_PRESENT_MODE once at startup and preserve the platform default when unset. Respect explicit VSync and try supported fallback modes if SDL rejects the first choice. Log the accepted mode so users can verify a change without an overlay.
+---
+ .../Graphics/SdlGpuPresentModeTest.cs         | 75 ++++++++++++++++++
+ .../Graphics/SdlGpu/SdlGpuRenderer.cs         | 79 +++++++++++++------
+ 2 files changed, 132 insertions(+), 22 deletions(-)
+ create mode 100644 osu.Framework.Tests/Graphics/SdlGpuPresentModeTest.cs
+
+diff --git a/osu.Framework.Tests/Graphics/SdlGpuPresentModeTest.cs b/osu.Framework.Tests/Graphics/SdlGpuPresentModeTest.cs
+new file mode 100644
+index 000000000..0486c2494
+--- /dev/null
++++ b/osu.Framework.Tests/Graphics/SdlGpuPresentModeTest.cs
+@@ -0,0 +1,75 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System.Collections.Generic;
++using NUnit.Framework;
++using osu.Framework.Graphics.SdlGpu;
++using static osu.Framework.Graphics.SdlGpu.SDL_GPUPresentMode;
++
++namespace osu.Framework.Tests.Graphics
++{
++    [TestFixture]
++    public class SdlGpuPresentModeTest
++    {
++        [TestCase(null, false, false)]
++        [TestCase(null, true, true)]
++        [TestCase("", false, false)]
++        [TestCase("auto", true, true)]
++        [TestCase("auto", false, false)]
++        [TestCase("  ImMeDiAtE ", false, true)]
++        [TestCase("mailbox", true, false)]
++        [TestCase("1", false, false)]
++        [TestCase("invalid", true, true)]
++        public void TestPreference(string? preference, bool platformDefault, bool expected)
++        {
++            Assert.That(SdlGpuRenderer.PreferImmediate(preference, platformDefault), Is.EqualTo(expected));
++        }
++
++        [TestCase(true, true, true, true, "Vsync")]
++        [TestCase(true, false, true, true, "Vsync")]
++        [TestCase(false, true, true, true, "Immediate")]
++        [TestCase(false, false, true, true, "Mailbox")]
++        [TestCase(false, true, false, true, "Mailbox")]
++        [TestCase(false, false, true, false, "Immediate")]
++        [TestCase(false, true, false, false, "Vsync")]
++        public void TestSupportedModes(bool vsync, bool preferImmediate, bool immediate, bool mailbox, string expected)
++        {
++            var calls = new List<SDL_GPUPresentMode>();
++            var selected = SdlGpuRenderer.TryApplyPresentMode(vsync, preferImmediate, immediate, mailbox, mode =>
++            {
++                calls.Add(mode);
++                return true;
++            });
++
++            Assert.That(selected.ToString(), Is.EqualTo(expected));
++            Assert.That(calls, Has.Count.EqualTo(1));
++            Assert.That(calls[0], Is.EqualTo(selected));
++        }
++
++        [TestCase(true)]
++        [TestCase(false)]
++        public void TestRejectedModes(bool preferImmediate)
++        {
++            var first = preferImmediate ? Immediate : Mailbox;
++            var second = preferImmediate ? Mailbox : Immediate;
++            SDL_GPUPresentMode[] order = [first, second, Vsync];
++
++            for (int reject = 1; reject <= order.Length; reject++)
++            {
++                var calls = new List<SDL_GPUPresentMode>();
++                var selected = SdlGpuRenderer.TryApplyPresentMode(false, preferImmediate, true, true, mode =>
++                {
++                    calls.Add(mode);
++                    return calls.Count > reject;
++                });
++
++                if (reject == order.Length)
++                    Assert.That(selected, Is.Null);
++                else
++                    Assert.That(selected, Is.EqualTo(order[reject]));
++
++                Assert.That(calls, Is.EqualTo(order[..System.Math.Min(reject + 1, order.Length)]));
++            }
++        }
++    }
++}
+diff --git a/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
+index a9bea28f0..e4618880d 100644
+--- a/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
++++ b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
+@@ -64,6 +64,7 @@ internal sealed unsafe class SdlGpuRenderer : Renderer, IDisposable
+
+         private bool supportsImmediatePresent;
+         private bool supportsMailboxPresent;
++        private bool preferImmediate;
+         private volatile bool verticalSync = true;
+         private volatile bool swapchainParamsDirty;
+         private uint allowedFramesInFlight = 2;
+@@ -333,6 +334,11 @@ protected override void Initialise(IGraphicsSurface graphicsSurface)
+             supportsImmediatePresent = SdlGpuNative.SDL_WindowSupportsGPUPresentMode(Device, sdlWindow, SDL_GPUPresentMode.Immediate) != 0;
+             supportsMailboxPresent = SdlGpuNative.SDL_WindowSupportsGPUPresentMode(Device, sdlWindow, SDL_GPUPresentMode.Mailbox) != 0;
+
++            // D3D12 needs Immediate for tearing and VRR. Linux keeps the tear-free Mailbox
++            // preference unless explicitly overridden for this process.
++            string? preference = OperatingSystem.IsLinux() ? Environment.GetEnvironmentVariable("OSU_SDLGPU_PRESENT_MODE") : null;
++            preferImmediate = PreferImmediate(preference, OperatingSystem.IsWindows());
++
+             // D3D12 sizes its flip-discard swapchain directly from allowedFramesInFlight (clamped to 2..3),
+             // whereas Vulkan forces at least 3 swapchain images for Mailbox. Only bump D3D12 to 3 buffers
+             // if it will fall back to Mailbox instead of Immediate.
+@@ -359,6 +365,7 @@ protected override void Initialise(IGraphicsSurface graphicsSurface)
+                           Shader Format:           {ActiveShaderFormat}
+                           Swapchain Format:        {swapchainFormat}
+                           Depth/Stencil Format:    {backbufferDepthFormat}
++                          Prefer Immediate:        {preferImmediate}
+                           Present Immediate:       {supportsImmediatePresent}
+                           Present Mailbox:         {supportsMailboxPresent}
+                           Allowed Frames InFlight: {allowedFramesInFlight}
+@@ -549,39 +556,67 @@ bool supported(SDL_GPUTextureFormat candidate)
+                 => SdlGpuNative.SDL_GPUTextureSupportsFormat(Device, candidate, SDL_GPUTextureType.Texture2D, SDL_GPUTextureUsageFlags.DepthStencilTarget) != 0;
+         }
+
++        internal static bool PreferImmediate(string? preference, bool platformDefault)
++        {
++            switch (preference?.Trim().ToLowerInvariant())
++            {
++                case "immediate":
++                    return true;
++
++                case "mailbox":
++                    return false;
++
++                case null:
++                case "":
++                case "auto":
++                    return platformDefault;
++
++                default:
++                    Logger.Log("Unknown OSU_SDLGPU_PRESENT_MODE. Expected auto, immediate or mailbox. Using platform default.", level: LogLevel.Important);
++                    return platformDefault;
++            }
++        }
++
+         private void applySwapchainParameters()
+         {
+             swapchainParamsDirty = false;
++            var selected = TryApplyPresentMode(verticalSync, preferImmediate, supportsImmediatePresent, supportsMailboxPresent, trySet);
++
++            if (selected == null)
++                throw new InvalidOperationException($"SDL_SetGPUSwapchainParameters failed: {SDL_GetError()}");
++
++            Logger.Log($"SDL_GPU present mode: {selected}");
++
++            bool trySet(SDL_GPUPresentMode mode)
++            {
++                if (SdlGpuNative.SDL_SetGPUSwapchainParameters(Device, sdlWindow, SDL_GPUSwapchainComposition.Sdr, mode) != 0)
++                    return true;
++
++                if (mode != SDL_GPUPresentMode.Vsync)
++                    Logger.Log($"SDL_GPU could not set {mode}: {SDL_GetError()}. Trying fallback.", level: LogLevel.Important);
++
++                return false;
++            }
++        }
+
++        internal static SDL_GPUPresentMode? TryApplyPresentMode(bool verticalSync, bool preferImmediate, bool supportsImmediate,
++                                                               bool supportsMailbox, Func<SDL_GPUPresentMode, bool> trySet)
++        {
+             if (!verticalSync)
+             {
+-                // On Windows, prefer Immediate over Mailbox: SDL3's D3D12 Mailbox uses Present(0, 0)
+-                // without DXGI_PRESENT_ALLOW_TEARING, which caps DXGI flip-discard to (BufferCount - 1) * refreshRate
+-                // and prevents FreeSync/VRR in borderless fullscreen. Keep Mailbox preferred on Linux so
+-                // Wayland stays tear-free.
+-                if (OperatingSystem.IsWindows())
+-                {
+-                    if (supportsImmediatePresent && trySet(SDL_GPUPresentMode.Immediate))
+-                        return;
++                ReadOnlySpan<SDL_GPUPresentMode> modes = preferImmediate
++                    ? [SDL_GPUPresentMode.Immediate, SDL_GPUPresentMode.Mailbox]
++                    : [SDL_GPUPresentMode.Mailbox, SDL_GPUPresentMode.Immediate];
+
+-                    if (supportsMailboxPresent && trySet(SDL_GPUPresentMode.Mailbox))
+-                        return;
+-                }
+-                else
++                foreach (var mode in modes)
+                 {
+-                    if (supportsMailboxPresent && trySet(SDL_GPUPresentMode.Mailbox))
+-                        return;
+-
+-                    if (supportsImmediatePresent && trySet(SDL_GPUPresentMode.Immediate))
+-                        return;
++                    bool supported = mode == SDL_GPUPresentMode.Immediate ? supportsImmediate : supportsMailbox;
++                    if (supported && trySet(mode))
++                        return mode;
+                 }
+             }
+
+-            if (!trySet(SDL_GPUPresentMode.Vsync))
+-                throw new InvalidOperationException($"SDL_SetGPUSwapchainParameters failed: {SDL_GetError()}");
+-
+-            bool trySet(SDL_GPUPresentMode mode)
+-                => SdlGpuNative.SDL_SetGPUSwapchainParameters(Device, sdlWindow, SDL_GPUSwapchainComposition.Sdr, mode) != 0;
++            return trySet(SDL_GPUPresentMode.Vsync) ? SDL_GPUPresentMode.Vsync : null;
+         }
+
+         private void allocateUnmanagedArenas()

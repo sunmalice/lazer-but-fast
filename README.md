@@ -2,7 +2,11 @@
 
 This is an unofficial patchset and proof-of-concept build for osu!lazer. It is not affiliated with, endorsed by, or supported by ppy Pty Ltd. Unofficial builds cannot submit scores to official osu! leaderboards.
 
-## Click [here](https://github.com/shavitush/lazer-but-fast/releases/latest) to download for Windows, Linux, and macOS
+## Linux Immediate mode
+
+This fork adds `OSU_SDLGPU_PRESENT_MODE` for Linux Vulkan. The custom AppImage prefers Immediate when VSync is off. You can compare Mailbox without installing MangoHud. See [Linux launch and build instructions](LINUX.md).
+
+[Original upstream downloads for Windows, Linux and macOS](https://github.com/shavitush/lazer-but-fast/releases/latest) use the upstream renderer settings.
 
 A patchset for osu!lazer (framework and osu) to significantly improve performance in both latency and throughput.  
 They replace the old OpenGL/Vulkan/D3D renderers with new SDL_GPU based renderers (D3D12/Vulkan/Metal), cut allocations and garbage collection pauses, lower input latency, increases input polling accuracy/reliability, and eliminate stutters (even in the song select carousel!); you'll even see **massive** improvements on complex maps (think Aspire), and storyboard rendering. osu!mania also sees *incredible* improvements for more intense charts.  
@@ -115,6 +119,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0024](patches/osu-framework/0024-skip-disposed-track-prescan.patch) Check disposal state in `TrackBass` queued actions so tracks replaced during fast Song Select scrolling skip `BassFlags.Prescan` and `SeekAsync` work on the audio thread.
 - [0025](patches/osu-framework/0025-bulk-textured-quad-rendering.patch) Add `TexturedQuad2D` and `IRenderer.DrawTexturedQuads` for submitting contiguous runs of screen-space quads sharing a texture, shader, and blend state, with an `SdlGpuRenderer` fast path using 8 MiB vertex chunks and 32-quad stack-staged tiles copied sequentially into mapped transfer memory.
 - [0026](patches/osu-framework/0026-timestamped-input-events.patch) Capture hardware event timestamps in SDL3 (converting `SDL_GetTicksNS` to `Stopwatch` ticks), SDL2, `WindowsMouseHandler`, and all `InputHandler` queues with atomic monotonic clamping, propagate `Timestamp` through `InputState`, `UIEvent`, `InputManager`, and `PassThroughInputManager`, and drain pending events across handlers in chronological order when `UseTimestampedInput` is enabled.
+- [0027](patches/osu-framework/0027-linux-present-mode.patch) Allow a per-launch Linux presentation preference, fall back to supported modes, and log the mode SDL accepted.
 
 ### SDL
 
