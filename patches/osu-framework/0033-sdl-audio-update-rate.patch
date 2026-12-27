@@ -1,0 +1,24 @@
+From 18ff776aab59b018cdacca4d1d67e00fa095a732 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:49:58 +0300
+Subject: [PATCH] Service active SDL sample queues at up to 2 kHz
+
+---
+ osu.Framework/Threading/AudioThread.cs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/osu.Framework/Threading/AudioThread.cs b/osu.Framework/Threading/AudioThread.cs
+index 8ce70fd..81f16d2 100644
+--- a/osu.Framework/Threading/AudioThread.cs
++++ b/osu.Framework/Threading/AudioThread.cs
+@@ -22,6 +22,10 @@ public class AudioThread : GameThread
+         public AudioThread()
+             : base(name: "Audio")
+         {
++            // Reduce the time queued hits wait for a mixer update on the SDL path.
++            if (SdlAudio.Enabled)
++                ActiveHz = 2000;
++
+             OnNewFrame += onNewFrame;
+             PreloadBass();
+         }

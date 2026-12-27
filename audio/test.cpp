@@ -41,12 +41,35 @@ int main(int argc, char **argv) {
     mix(out,128,2);
     assert(out[0] == .25f && out[1] == .25f && out[36] == .25f && out[37] == .25f);
     assert(hits == 2 && spaced == 1);
+    // Two samples triggered at the same instant share the exact song frame.
+    clockLead = calibratedLead(64. / hz);
+    assert(std::abs(clockLead - .002) < 1e-10);
+    assert(calibratedLead(256. / hz) == 0);
+    voice(a)->seek(0);
+    voice(b)->seek(0);
+    voice(a)->pending = voice(b)->pending = true;
+    voice(a)->requested = voice(b)->requested = 2.5 - clockLead + 17. / hz;
+    mix(out, 64, 2.5);
+    assert(out[0] == 0 && out[34] == .5f && out[35] == .5f);
+    voice(a)->seek(0);
+    voice(a)->pending = true;
+    voice(a)->requested = 2.5;
+    mix(out, 64, 2.51);
+    assert(out[0] == .25f && !voice(a)->pending);
+    clockLead = 0;
     BASS_StreamFree(a);
     BASS_StreamFree(b);
 
     int id = addVoice(pcm, false, 0);
     auto &track = *voice(id);
     BASS_Mixer_StreamAddChannel(bus, id, 0);
+    clockLead = calibratedLead(64. / hz);
+    mix(out, 64, 2.);
+    assert(std::abs(track.audible(2.) - 96.) < .001);
+    assert(std::abs(track.audible(2.1) - 96.) < .001); // no runaway on a missed callback
+    track.seek(0);
+    assert(track.audible(2.1) == 0);
+    clockLead = 0;
     mix(out, 240, 2.005);
     assert(track.audible(2.003) == 0);
     assert(std::abs(track.audible(2.0075) - 120) < .001);

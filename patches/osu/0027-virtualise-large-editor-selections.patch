@@ -1,0 +1,613 @@
+From c0e793e98cc466e0b779bb3fe7c750716e4aaa18 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:49:58 +0300
+Subject: [PATCH] Keep large editor selections in the model and recycle
+ offscreen visuals
+
+---
+ osu.Game/Rulesets/Edit/HitObjectComposer.cs   |  31 ++++++
+ .../Edit/ScrollingHitObjectComposer.cs        |  33 +++++-
+ .../Compose/Components/BlueprintContainer.cs  |  26 +++--
+ .../Components/EditorBlueprintContainer.cs    | 105 ++++++++++++------
+ .../Components/EditorSelectionHandler.cs      |   2 +-
+ .../Compose/Components/HitObjectInspector.cs  |  23 +++-
+ .../Compose/Components/SelectionHandler.cs    |  47 ++++++--
+ .../Timeline/TimelineBlueprintContainer.cs    |   8 +-
+ osu.Game/Screens/Edit/EditorBeatmap.cs        |   8 +-
+ 9 files changed, 221 insertions(+), 62 deletions(-)
+
+diff --git a/osu.Game/Rulesets/Edit/HitObjectComposer.cs b/osu.Game/Rulesets/Edit/HitObjectComposer.cs
+index ea6da0f..d57e979 100644
+--- a/osu.Game/Rulesets/Edit/HitObjectComposer.cs
++++ b/osu.Game/Rulesets/Edit/HitObjectComposer.cs
+@@ -306,6 +306,7 @@ protected override void LoadComplete()
+
+             InputManager = GetContainingInputManager()!;
+
++            updateSelectionLifetime();
+             hasTiming = EditorBeatmap.HasTiming.GetBoundCopy();
+             hasTiming.BindValueChanged(timing =>
+             {
+@@ -403,8 +404,36 @@ protected virtual DrawableRuleset<TObject> CreateDrawableRuleset(Ruleset ruleset
+
+         #region Tool selection logic
+
++        // Keep small groups visible for cross-time editing. Large groups retain the complete
++        // model selection, while the normal playfield and timeline windows recycle visuals.
++        private readonly HashSet<HitObject> pinnedSelection = new HashSet<HitObject>();
++
++        private void updateSelectionLifetime()
++        {
++            var items = EditorBeatmap.SelectedHitObjects;
++            bool pin = items.Count <= MaxPinnedSelection;
++
++            foreach (var item in pinnedSelection)
++            {
++                if (!pin || !items.Contains(item))
++                    Playfield.SetKeepAlive(item, false);
++            }
++
++            pinnedSelection.Clear();
++            if (!pin)
++                return;
++
++            foreach (var item in items)
++            {
++                pinnedSelection.Add(item);
++                Playfield.SetKeepAlive(item, true);
++            }
++        }
++
+         private void selectionChanged(object? sender, NotifyCollectionChangedEventArgs changedArgs)
+         {
++            updateSelectionLifetime();
++
+             if (EditorBeatmap.SelectedHitObjects.Any())
+             {
+                 // ensure in selection mode if a selection is made.
+@@ -525,6 +554,8 @@ public virtual void OnReleased(KeyBindingReleaseEvent<GlobalAction> e)
+     [Cached]
+     public abstract partial class HitObjectComposer : CompositeDrawable
+     {
++        internal const int MaxPinnedSelection = 64;
++
+         public const float TOOLBOX_CONTRACTED_SIZE_LEFT = 60;
+         public const float TOOLBOX_CONTRACTED_SIZE_RIGHT = 120;
+
+diff --git a/osu.Game/Rulesets/Edit/ScrollingHitObjectComposer.cs b/osu.Game/Rulesets/Edit/ScrollingHitObjectComposer.cs
+index addb1bf..7eeaea0 100644
+--- a/osu.Game/Rulesets/Edit/ScrollingHitObjectComposer.cs
++++ b/osu.Game/Rulesets/Edit/ScrollingHitObjectComposer.cs
+@@ -2,7 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+
+ using System;
+-using System.Linq;
++using System.Collections.Specialized;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.ObjectExtensions;
+@@ -86,6 +86,8 @@ private void load(OsuConfigManager config)
+                 AddInternal(beatSnapGrid);
+
+             EditorBeatmap.ControlPointInfo.ControlPointsChanged += expireComposeScreenOnControlPointChange;
++            EditorBeatmap.SelectedHitObjects.CollectionChanged += invalidateRange;
++            EditorBeatmap.BeatmapReprocessed += invalidateRange;
+         }
+
+         protected override void UpdateAfterChildren()
+@@ -95,6 +97,24 @@ protected override void UpdateAfterChildren()
+             updateBeatSnapGrid();
+         }
+
++        private (double start, double end)? selectedRange;
++
++        private void invalidateRange(object? sender, NotifyCollectionChangedEventArgs args) => invalidateRange();
++        private void invalidateRange() => selectedRange = null;
++
++        private (double, double) getSelectionRange()
++        {
++            double start = double.PositiveInfinity;
++            double end = double.NegativeInfinity;
++            foreach (var item in EditorBeatmap.SelectedHitObjects)
++            {
++                start = Math.Min(start, item.StartTime);
++                end = Math.Max(end, item.GetEndTime());
++            }
++
++            return (start, end);
++        }
++
+         private void updateBeatSnapGrid()
+         {
+             if (beatSnapGrid == null)
+@@ -102,9 +122,12 @@ private void updateBeatSnapGrid()
+
+             if (BlueprintContainer.CurrentTool is SelectTool)
+             {
+-                if (EditorBeatmap.SelectedHitObjects.Any())
++                if (EditorBeatmap.SelectedHitObjects.Count > 0)
+                 {
+-                    beatSnapGrid.SelectionTimeRange = (EditorBeatmap.SelectedHitObjects.Min(h => h.StartTime), EditorBeatmap.SelectedHitObjects.Max(h => h.GetEndTime()));
++                    if (selectedRange == null || EditorBeatmap.UpdateInProgress.Value)
++                        selectedRange = getSelectionRange();
++
++                    beatSnapGrid.SelectionTimeRange = selectedRange;
+                 }
+                 else
+                     beatSnapGrid.SelectionTimeRange = null;
+@@ -141,7 +164,11 @@ protected override void Dispose(bool isDisposing)
+             base.Dispose(isDisposing);
+
+             if (EditorBeatmap.IsNotNull())
++            {
+                 EditorBeatmap.ControlPointInfo.ControlPointsChanged -= expireComposeScreenOnControlPointChange;
++                EditorBeatmap.SelectedHitObjects.CollectionChanged -= invalidateRange;
++                EditorBeatmap.BeatmapReprocessed -= invalidateRange;
++            }
+         }
+
+         private void expireComposeScreenOnControlPointChange() => editor?.ReloadComposeScreen();
+diff --git a/osu.Game/Screens/Edit/Compose/Components/BlueprintContainer.cs b/osu.Game/Screens/Edit/Compose/Components/BlueprintContainer.cs
+index d4c70d5..c81c5e2 100644
+--- a/osu.Game/Screens/Edit/Compose/Components/BlueprintContainer.cs
++++ b/osu.Game/Screens/Edit/Compose/Components/BlueprintContainer.cs
+@@ -177,7 +177,7 @@ protected override void OnMouseUp(MouseUpEvent e)
+                 endClickSelection(e);
+                 clickSelectionHandled = false;
+                 doubleClickHandled = false;
+-                isDraggingBlueprint = false;
++                IsDraggingBlueprint = false;
+                 wasDragStarted = false;
+             });
+
+@@ -196,7 +196,7 @@ protected override bool OnDragStart(DragStartEvent e)
+
+             if (movementBlueprints != null)
+             {
+-                isDraggingBlueprint = true;
++                IsDraggingBlueprint = true;
+                 changeHandler?.BeginChange();
+                 return true;
+             }
+@@ -222,7 +222,7 @@ protected override void OnDragEnd(DragEndEvent e)
+         {
+             lastDragEvent = null;
+
+-            if (isDraggingBlueprint)
++            if (IsDraggingBlueprint)
+             {
+                 DragOperationCompleted();
+                 changeHandler?.EndChange();
+@@ -256,7 +256,7 @@ protected override bool OnKeyDown(KeyDownEvent e)
+             switch (e.Key)
+             {
+                 case Key.Escape:
+-                    if (!SelectionHandler.SelectedBlueprints.Any())
++                    if (SelectedItems.Count == 0)
+                         return false;
+
+                     DeselectAll();
+@@ -327,17 +327,27 @@ protected virtual void AddBlueprintFor(T item)
+
+             SelectionBlueprints.Add(blueprint);
+
+-            if (SelectionHandler.SelectedItems.Contains(item))
++            if (SelectionHandler.ContainsItem(item))
+                 blueprint.Select();
+
+             OnBlueprintAdded(blueprint.Item);
+         }
+
+-        protected void RemoveBlueprintFor(T item)
++        protected void RemoveBlueprintFor(T item) => RemoveBlueprintFor(item, false);
++
++        protected void RemoveBlueprintFor(T item, bool preserveSelection)
+         {
+             if (!blueprintMap.Remove(item, out var blueprintToRemove))
+                 return;
+
++            // The object can fall out of the playfield's lifetime window without being deleted.
++            // Retire its visual without sending a deselection back through the bound lists.
++            if (preserveSelection)
++            {
++                blueprintToRemove.Deselected -= OnBlueprintDeselected;
++                SelectionHandler.DetachBlueprint(blueprintToRemove);
++            }
++
+             blueprintToRemove.Deselect();
+             blueprintToRemove.Selected -= OnBlueprintSelected;
+             blueprintToRemove.Deselected -= OnBlueprintDeselected;
+@@ -442,7 +452,7 @@ bool runForBlueprint(SelectionBlueprint<T> blueprint)
+         private bool endClickSelection(MouseButtonEvent e)
+         {
+             // If already handled a selection, double-click, or drag, we don't want to perform a mouse up / click action.
+-            if (clickSelectionHandled || doubleClickHandled || isDraggingBlueprint || wasDragStarted) return true;
++            if (clickSelectionHandled || doubleClickHandled || IsDraggingBlueprint || wasDragStarted) return true;
+
+             if (e.Button != MouseButton.Left) return false;
+
+@@ -545,7 +555,7 @@ protected virtual void OnBlueprintDeselected(SelectionBlueprint<T> blueprint)
+         /// <summary>
+         /// Whether a blueprint is currently being dragged.
+         /// </summary>
+-        private bool isDraggingBlueprint;
++        protected bool IsDraggingBlueprint { get; private set; }
+
+         /// <summary>
+         /// Whether a drag operation was started at all.
+diff --git a/osu.Game/Screens/Edit/Compose/Components/EditorBlueprintContainer.cs b/osu.Game/Screens/Edit/Compose/Components/EditorBlueprintContainer.cs
+index e8de1ea..4fa5a53 100644
+--- a/osu.Game/Screens/Edit/Compose/Components/EditorBlueprintContainer.cs
++++ b/osu.Game/Screens/Edit/Compose/Components/EditorBlueprintContainer.cs
+@@ -4,7 +4,6 @@
+ #nullable disable
+
+ using System.Collections.Generic;
+-using System.Collections.Specialized;
+ using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics;
+@@ -47,18 +46,20 @@ protected override void LoadComplete()
+
+             InputManager = GetContainingInputManager();
+
+-            Beatmap.HitObjectAdded += AddBlueprintFor;
+             Beatmap.HitObjectRemoved += RemoveBlueprintFor;
+-            Beatmap.SelectedHitObjects.CollectionChanged += updateSelectionLifetime;
+
+-            if (Composer != null)
++            // A batch insert (including undo) may restore the entire map. With a composer,
++            // let playfield usage drive creation for both the playfield and the timeline.
++            if (Composer == null)
++                Beatmap.HitObjectAdded += AddBlueprintFor;
++            else
+             {
+                 foreach (var obj in Composer.HitObjects)
+                     AddBlueprintFor(obj.HitObject);
+
+                 usageEventBuffer = new HitObjectUsageEventBuffer(Composer.Playfield);
+                 usageEventBuffer.HitObjectUsageBegan += AddBlueprintFor;
+-                usageEventBuffer.HitObjectUsageFinished += RemoveBlueprintFor;
++                usageEventBuffer.HitObjectUsageFinished += item => RemoveBlueprintFor(item, true);
+                 usageEventBuffer.HitObjectUsageTransferred += TransferBlueprintFor;
+             }
+         }
+@@ -101,13 +102,58 @@ protected virtual void TransferBlueprintFor(HitObject hitObject, DrawableHitObje
+         {
+         }
+
++        private HitObject[] dragAnchors;
++
++        protected override bool OnDragStart(DragStartEvent e)
++        {
++            if (!base.OnDragStart(e))
++                return false;
++
++            // Scrolling can retire the movement reference part-way through a timeline drag.
++            // Retain only the visual snapshot used by this drag, never the entire selection.
++            if (IsDraggingBlueprint && Composer != null && SelectedItems.Count > HitObjectComposer.MaxPinnedSelection)
++            {
++                dragAnchors = SelectionHandler.SelectedBlueprints.Select(b => b.Item).ToArray();
++                foreach (var item in dragAnchors)
++                    Composer.Playfield.SetKeepAlive(item, true);
++            }
++
++            return true;
++        }
++
++        protected override void OnDragEnd(DragEndEvent e)
++        {
++            base.OnDragEnd(e);
++            releaseDragAnchors();
++        }
++
++        private void releaseDragAnchors()
++        {
++            if (dragAnchors == null)
++                return;
++
++            foreach (var item in dragAnchors)
++            {
++                if (SelectedItems.Count > HitObjectComposer.MaxPinnedSelection || !SelectedItems.Contains(item))
++                    Composer.Playfield.SetKeepAlive(item, false);
++            }
++
++            dragAnchors = null;
++        }
++
+         protected override void DragOperationCompleted()
+         {
+             base.DragOperationCompleted();
+
+             // handle positional change etc.
++            foreach (var item in SelectedItems)
++                Beatmap.Update(item);
++
+             foreach (var blueprint in SelectionBlueprints)
+-                Beatmap.Update(blueprint.Item);
++            {
++                if (!blueprint.IsSelected)
++                    Beatmap.Update(blueprint.Item);
++            }
+         }
+
+         protected override bool OnDoubleClick(DoubleClickEvent e)
+@@ -125,52 +171,41 @@ protected override bool OnDoubleClick(DoubleClickEvent e)
+
+         protected override void SelectAll()
+         {
+-            Composer.Playfield.KeepAllAlive();
+-            SelectedItems.AddRange(Beatmap.HitObjects.Except(SelectedItems).ToArray());
++            // Make one logical selection. The playfield decides which objects need drawables.
++            var additions = Beatmap.HitObjects.Except(SelectedItems).ToArray();
++            if (additions.Length > 0)
++                SelectedItems.AddRange(additions);
+         }
+
+-        /// <summary>
+-        /// Ensures that newly-selected hitobjects are kept alive
+-        /// and drops that keep-alive from newly-deselected objects.
+-        /// </summary>
+-        private void updateSelectionLifetime(object sender, NotifyCollectionChangedEventArgs e)
++        private readonly HashSet<HitObject> dragSelection = new HashSet<HitObject>();
++
++        protected override void UpdateSelectionFromDragBox(HashSet<HitObject> selectionBeforeDrag)
+         {
+-            if (e.NewItems != null)
+-            {
+-                foreach (HitObject newSelection in e.NewItems)
+-                    Composer.Playfield.SetKeepAlive(newSelection, true);
+-            }
++            var quad = DragBox.Box.ScreenSpaceDrawQuad;
++            dragSelection.Clear();
++            dragSelection.UnionWith(selectionBeforeDrag);
+
+-            if (e.OldItems != null)
++            foreach (var blueprint in SelectionBlueprints)
+             {
+-                foreach (HitObject oldSelection in e.OldItems)
+-                    Composer.Playfield.SetKeepAlive(oldSelection, false);
++                if ((blueprint.IsSelected || blueprint.IsSelectable) && quad.Contains(blueprint.ScreenSpaceSelectionPoint))
++                    dragSelection.Add(blueprint.Item);
+             }
+-        }
+-
+-        protected override void OnBlueprintSelected(SelectionBlueprint<HitObject> blueprint)
+-        {
+-            base.OnBlueprintSelected(blueprint);
+-
+-            Composer.Playfield.SetKeepAlive(blueprint.Item, true);
+-        }
+-
+-        protected override void OnBlueprintDeselected(SelectionBlueprint<HitObject> blueprint)
+-        {
+-            base.OnBlueprintDeselected(blueprint);
+
+-            Composer.Playfield.SetKeepAlive(blueprint.Item, false);
++            SelectedItems.RemoveAll(item => !dragSelection.Contains(item));
++            dragSelection.ExceptWith(SelectedItems);
++            if (dragSelection.Count > 0)
++                SelectedItems.AddRange(dragSelection);
+         }
+
+         protected override void Dispose(bool isDisposing)
+         {
++            releaseDragAnchors();
+             base.Dispose(isDisposing);
+
+             if (Beatmap != null)
+             {
+                 Beatmap.HitObjectAdded -= AddBlueprintFor;
+                 Beatmap.HitObjectRemoved -= RemoveBlueprintFor;
+-                Beatmap.SelectedHitObjects.CollectionChanged -= updateSelectionLifetime;
+             }
+
+             usageEventBuffer?.Dispose();
+diff --git a/osu.Game/Screens/Edit/Compose/Components/EditorSelectionHandler.cs b/osu.Game/Screens/Edit/Compose/Components/EditorSelectionHandler.cs
+index 1807f3c..a6caba1 100644
+--- a/osu.Game/Screens/Edit/Compose/Components/EditorSelectionHandler.cs
++++ b/osu.Game/Screens/Edit/Compose/Components/EditorSelectionHandler.cs
+@@ -49,7 +49,7 @@ protected override bool ShouldQuickDelete(MouseButtonEvent e)
+         /// <returns>The relevant menu items.</returns>
+         protected override IEnumerable<MenuItem> GetContextMenuItemsForSelection(IEnumerable<SelectionBlueprint<HitObject>> selection)
+         {
+-            if (SelectedBlueprints.All(b => b.Item is IHasComboInformation) && composer.SelectionNewComboState != null)
++            if (SelectedItems.All(item => item is IHasComboInformation) && composer.SelectionNewComboState != null)
+             {
+                 yield return new TernaryStateToggleMenuItem(EditorStrings.NewCombo)
+                 {
+diff --git a/osu.Game/Screens/Edit/Compose/Components/HitObjectInspector.cs b/osu.Game/Screens/Edit/Compose/Components/HitObjectInspector.cs
+index 2050c29..0338449 100644
+--- a/osu.Game/Screens/Edit/Compose/Components/HitObjectInspector.cs
++++ b/osu.Game/Screens/Edit/Compose/Components/HitObjectInspector.cs
+@@ -4,6 +4,7 @@
+ using System;
+ using System.Linq;
+ using osu.Framework.Threading;
++using osu.Game.Rulesets.Edit;
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Rulesets.Objects.Types;
+
+@@ -19,9 +20,28 @@ protected override void LoadComplete()
+             EditorBeatmap.PlacementObject.BindValueChanged(_ => updateInspectorText());
+             EditorBeatmap.TransactionBegan += updateInspectorText;
+             EditorBeatmap.TransactionEnded += updateInspectorText;
++            EditorBeatmap.BeatmapReprocessed += refreshLargeSelection;
+             updateInspectorText();
+         }
+
++        private void refreshLargeSelection()
++        {
++            if (EditorBeatmap.SelectedHitObjects.Count > HitObjectComposer.MaxPinnedSelection)
++                Scheduler.AddOnce(updateInspectorText);
++        }
++
++        protected override void Dispose(bool isDisposing)
++        {
++            if (EditorBeatmap != null)
++            {
++                EditorBeatmap.BeatmapReprocessed -= refreshLargeSelection;
++                EditorBeatmap.TransactionBegan -= updateInspectorText;
++                EditorBeatmap.TransactionEnded -= updateInspectorText;
++            }
++
++            base.Dispose(isDisposing);
++        }
++
+         private ScheduledDelegate? rollingTextUpdate;
+
+         private void updateInspectorText()
+@@ -43,7 +63,8 @@ private void updateInspectorText()
+
+             // I'd hope there's a better way to do this, but I don't want to bind to each and every property above to watch for changes.
+             // This is a good middle-ground for the time being.
+-            if (objects.Length > 0)
++            // Large selection summaries refresh on edits, avoiding full-map scans while idle.
++            if (objects.Length > 0 && objects.Length <= HitObjectComposer.MaxPinnedSelection)
+                 rollingTextUpdate ??= Scheduler.AddDelayed(updateInspectorText, 250);
+         }
+
+diff --git a/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs b/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs
+index ee78700..813381d 100644
+--- a/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs
++++ b/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs
+@@ -87,7 +87,11 @@ private void load()
+                 SelectionBox = CreateSelectionBox(),
+             });
+
+-            SelectedItems.BindCollectionChanged((_, _) => Scheduler.AddOnce(updateVisibility), true);
++            SelectedItems.BindCollectionChanged((_, _) =>
++            {
++                selectedLookup = null;
++                Scheduler.AddOnce(updateVisibility);
++            }, true);
+         }
+
+         public SelectionBox CreateSelectionBox()
+@@ -237,12 +241,13 @@ protected void DeselectAll()
+         internal virtual void HandleSelected(SelectionBlueprint<T> blueprint)
+         {
+             // there are potentially multiple SelectionHandlers active, but we only want to add items to the selected list once.
+-            if (!SelectedItems.Contains(blueprint.Item))
++            if (!ContainsItem(blueprint.Item))
++            {
+                 SelectedItems.Add(blueprint.Item);
++                ContextMenuContainer?.CloseMenu();
++            }
+
+             selectedBlueprints.Add(blueprint);
+-
+-            ContextMenuContainer?.CloseMenu();
+         }
+
+         /// <summary>
+@@ -251,10 +256,29 @@ internal virtual void HandleSelected(SelectionBlueprint<T> blueprint)
+         /// <param name="blueprint">The blueprint.</param>
+         internal virtual void HandleDeselected(SelectionBlueprint<T> blueprint)
+         {
+-            SelectedItems.Remove(blueprint.Item);
+-            selectedBlueprints.Remove(blueprint);
++            if (ContainsItem(blueprint.Item))
++                SelectedItems.Remove(blueprint.Item);
++
++            DetachBlueprint(blueprint);
++        }
++
++        // Recreated visuals must not perform a full list scan for every object on a seek.
++        private HashSet<T>? selectedLookup;
++
++        internal bool ContainsItem(T item)
++        {
++            if (SelectedItems.Count <= HitObjectComposer.MaxPinnedSelection)
++                return SelectedItems.Contains(item);
++
++            // A bound sibling may be processing its own change callback before ours runs.
++            if (selectedLookup == null || selectedLookup.Count != SelectedItems.Count)
++                selectedLookup = new HashSet<T>(SelectedItems);
++
++            return selectedLookup.Contains(item);
+         }
+
++        internal void DetachBlueprint(SelectionBlueprint<T> blueprint) => selectedBlueprints.Remove(blueprint);
++
+         protected virtual bool ShouldQuickDelete(MouseButtonEvent e) => e.Button == MouseButton.Middle || (e.ShiftPressed && e.Button == MouseButton.Right);
+
+         /// <summary>
+@@ -348,7 +372,7 @@ private void updateVisibility()
+             int count = SelectedItems.Count;
+
+             SelectionBox.Text = count > 0 ? count.ToString() : string.Empty;
+-            SelectionBox.FadeTo(count > 0 ? 1 : 0);
++            updateBoxVisibility();
+
+             OnSelectionChanged();
+         }
+@@ -365,6 +389,7 @@ protected override void Update()
+         {
+             base.Update();
+
++            updateBoxVisibility();
+             if (selectedBlueprints.Count == 0)
+                 return;
+
+@@ -382,6 +407,12 @@ protected override void Update()
+
+         #endregion
+
++        // The logical selection can stay non-empty even when no selected objects are on screen.
++        private void updateBoxVisibility()
++        {
++            SelectionBox.Alpha = selectedBlueprints.Count > 0 && SelectedItems.Count > 0 ? 1 : 0;
++        }
++
+         #region Context Menu
+
+         public MenuItem[] ContextMenuItems
+@@ -395,7 +426,7 @@ public MenuItem[] ContextMenuItems
+
+                 items.AddRange(GetContextMenuItemsForSelection(SelectedBlueprints));
+
+-                if (SelectedBlueprints.Count == 1)
++                if (SelectedItems.Count == 1 && SelectedBlueprints.Count == 1)
+                     items.AddRange(SelectedBlueprints[0].ContextMenuItems);
+
+                 items.Add(new OsuMenuItem(CommonStrings.ButtonsDelete, MenuItemType.Destructive, DeleteSelected)
+diff --git a/osu.Game/Screens/Edit/Compose/Components/Timeline/TimelineBlueprintContainer.cs b/osu.Game/Screens/Edit/Compose/Components/Timeline/TimelineBlueprintContainer.cs
+index 4c6fff9..18fcc28 100644
+--- a/osu.Game/Screens/Edit/Compose/Components/Timeline/TimelineBlueprintContainer.cs
++++ b/osu.Game/Screens/Edit/Compose/Components/Timeline/TimelineBlueprintContainer.cs
+@@ -277,11 +277,9 @@ protected override void UpdateSelectionFromDragBox(HashSet<HitObject> selectionB
+
+             SelectedItems.RemoveAll(hitObject => !shouldBeSelected(hitObject));
+
+-            foreach (var hitObject in Beatmap.HitObjects.Except(SelectedItems).Where(shouldBeSelected))
+-            {
+-                Composer.Playfield.SetKeepAlive(hitObject, true);
+-                SelectedItems.Add(hitObject);
+-            }
++            var additions = Beatmap.HitObjects.Where(shouldBeSelected).Except(SelectedItems).ToArray();
++            if (additions.Length > 0)
++                SelectedItems.AddRange(additions);
+
+             bool shouldBeSelected(HitObject hitObject)
+             {
+diff --git a/osu.Game/Screens/Edit/EditorBeatmap.cs b/osu.Game/Screens/Edit/EditorBeatmap.cs
+index 58f1198..76ee9e2 100644
+--- a/osu.Game/Screens/Edit/EditorBeatmap.cs
++++ b/osu.Game/Screens/Edit/EditorBeatmap.cs
+@@ -504,7 +504,13 @@ protected override void UpdateState()
+             var updates = batchPendingUpdates.ToArray();
+             batchPendingUpdates.Clear();
+
+-            foreach (var h in deletes) SelectedHitObjects.Remove(h);
++            if (deletes.Length == 1)
++                SelectedHitObjects.Remove(deletes[0]);
++            else if (deletes.Length > 1 && SelectedHitObjects.Count > 0)
++            {
++                var removed = new HashSet<HitObject>(deletes);
++                SelectedHitObjects.RemoveAll(removed.Contains);
++            }
+
+             foreach (var h in deletes) HitObjectRemoved?.Invoke(h);
+             foreach (var h in inserts) HitObjectAdded?.Invoke(h);

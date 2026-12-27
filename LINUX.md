@@ -10,6 +10,12 @@ Select **Settings → Graphics → Frame limiter → Uncapped**. The frame limit
 
 The custom package includes an experimental [SDL3 and FFmpeg backend](audio/README.md) with output latency estimation and hitsound scheduling. Look for `Audio output initialised SDL3/FFmpeg` in the runtime log and `[AudioTiming]` next to the frame summaries. The estimated latency is not a hardware loopback measurement.
 
+PipeWire requests 64-frame buffers and calibrates the song clock to the previous client. See [audio timing](audio/README.md#timing-and-limitations) for driver overrides and limitations.
+
+## Editor selections
+
+Ctrl+A and drag selection keep the complete selection in the beatmap. With more than 64 selected objects, the editor draws outlines and snap handles for the objects around the playhead. Seek to an object to see its outline. The total count, range and bulk edits continue to use the whole selection. Smaller selections retain their cross-time visuals.
+
 ## Run the AppImage
 
 The AppImage built by [the packaging script](tools/package-linux.sh) requests Immediate first on Linux. It uses the same data directory and settings as lazer-but-fast. Close any running client first.

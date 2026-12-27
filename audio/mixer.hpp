@@ -17,13 +17,21 @@ inline double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// PipeWire loopback at 48 kHz measured a 3 1/3 ms lead of the legacy song clock
+// over the captured song. A 64-frame SDL period leaves ~2 ms to compensate.
+// Limit prediction to half a period beyond the newest written sample.
+inline double calibratedLead(double seconds) {
+    return std::clamp(1. / 300 - seconds, 0., 1.5 * seconds);
+}
+inline std::atomic<double> clockLead{0};
+
 // A playout anchor describes one span of the queued audio, including its speed at mix time.
 // This keeps a seek, rate change or callback boundary from moving the reported clock early.
 struct Anchor {
     double start = 0, pos = 0, step = 0;
     int count = 0;
-    double position(double t) const {
-        return pos + step * std::clamp((t - start) * hz, 0., double(count));
+    double position(double t, double prediction = 0) const {
+        return pos + step * std::clamp((t - start) * hz, 0., double(count) + prediction * hz);
     }
 };
 
@@ -36,7 +44,7 @@ struct Voice {
     bool sample = false, ended = false, reverse = false, pending = false;
     double pos = 0, restart = 0, freq = 1, tempo = 1, requested = 0, endTime = 0;
     float volume = 1, pan = 0;
-    std::array<Anchor, 32> history{};
+    std::array<Anchor, 96> history{};
     unsigned head = 0, used = 0;
     std::unique_ptr<soundtouch::SoundTouch> stretch;
     double feed = 0;
@@ -46,9 +54,14 @@ struct Voice {
 
     double audible(double t) const {
         if (!used || sample) return pos;
+        double lead = clockLead.load(std::memory_order_relaxed);
+        t += lead;
         for (unsigned n = 1; n <= used; ++n) {
             const auto &a = history[(head - n) % history.size()];
-            if (t >= a.start || n == used) return std::clamp(a.position(t), 0., double(clip->frames()));
+            if (t >= a.start || n == used) {
+                double predict = n == 1 && !ended ? lead / 3 : 0.;
+                return std::clamp(a.position(t, predict), 0., double(clip->frames()));
+            }
         }
         return pos;
     }
@@ -198,8 +211,8 @@ inline std::atomic<double> period{0}, latency{0};
 inline std::atomic<float> cpu{0};
 inline std::atomic<uint64_t> callbacks{0}, hits{0}, spaced{0};
 
-// Start the first new hitsound at the earliest writable sample. Preserve sub-buffer
-// intervals for other requests without imposing a fixed extra block of latency.
+// Map the input timestamp into the same clock as the song. If the matching sample
+// has already been submitted, start at frame zero and preserve relative spacing.
 inline void mix(float *out, int frames, double start) {
     std::lock_guard lock(gate);
     double first = INFINITY;
@@ -208,6 +221,8 @@ inline void mix(float *out, int frames, double start) {
             auto &v = voices.at(key);
             if (v.pending && v.active()) first = std::min(first, v.requested);
         }
+    double lead = clockLead.load(std::memory_order_relaxed);
+    if (lead > 0) first = std::min(first, start - lead);
     float temp[2 * block];
     for (int offset = 0; offset < frames; offset += block) {
         int n = std::min(block, frames - offset);

@@ -3,6 +3,7 @@
 #include "mixer.hpp"
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <cstdlib>
 
@@ -22,8 +23,10 @@ std::atomic<double> extraLatency{0};
 void initialise() {
     std::call_once(init, [] {
         av_log_set_level(AV_LOG_ERROR);
-        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128", SDL_HINT_DEFAULT);
         SDL_InitSubSystem(SDL_INIT_AUDIO);
+        const char *driver = SDL_GetCurrentAudioDriver();
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
+                                driver && std::string_view(driver) == "pipewire" ? "64" : "128", SDL_HINT_DEFAULT);
         if (auto *s = std::getenv("OSU_SDL_AUDIO_EXTRA_MS")) {
             double ms = std::strtod(s, nullptr);
             if (std::isfinite(ms)) extraLatency = std::clamp(ms, 0., 100.) / 1000;
@@ -124,9 +127,9 @@ API const char *LazerAudioReport() {
             }
         }
     }
-    snprintf(report, sizeof(report), "SDL3/FFmpeg %s driver=%s device=%d rate=%d period_ms=%.3f estimated_output_ms=%.3f extra_ms=%.3f "
+    snprintf(report, sizeof(report), "SDL3/FFmpeg %s driver=%s device=%d rate=%d period_ms=%.3f estimated_output_ms=%.3f extra_ms=%.3f clock_lead_ms=%.3f "
              "callbacks=%llu samples=%llu spaced=%llu tracks=%d song_ms=%.3f speed=%.3f mix_cpu_pct=%.2f",
-             av_version_info(), driver ? driver : "none", int(current), hz, period * 1000, latency * 1000, extraLatency * 1000,
+             av_version_info(), driver ? driver : "none", int(current), hz, period * 1000, latency * 1000, extraLatency * 1000, clockLead * 1000,
              (unsigned long long)callbacks, (unsigned long long)hits, (unsigned long long)spaced, tracks, position, rate, double(cpu));
     return report;
 }
@@ -144,7 +147,7 @@ API int BASS_Init(int i, int, int, void *, void *) {
     if (!id) { error = 23; return 0; }
     closeOutput();
     if (i == 0) {
-        period = latency = 0.;
+        period = latency = clockLead = 0.;
         silent = std::jthread([](std::stop_token stop) {
             auto next = std::chrono::steady_clock::now();
             while (!stop.stop_requested()) {
@@ -162,6 +165,10 @@ API int BASS_Init(int i, int, int, void *, void *) {
         SDL_AudioSpec actual{};
         period = SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &actual, &frames) && actual.freq > 0
             ? frames / double(actual.freq) : 128. / hz;
+        const char *driver = SDL_GetCurrentAudioDriver();
+        const char *timing = std::getenv("OSU_SDL_AUDIO_TIMING");
+        bool calibrated = driver && std::string_view(driver) == "pipewire" && !(timing && std::string_view(timing) == "raw");
+        clockLead = calibrated ? calibratedLead(period) : 0.;
         latency = period + extraLatency;
         if (!SDL_ResumeAudioStreamDevice(stream)) { closeOutput(); error = 3; return 0; }
     }

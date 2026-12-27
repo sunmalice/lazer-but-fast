@@ -125,6 +125,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0030](patches/osu-framework/0030-reuse-completed-gpu-fences.patch) Defer fence queries until needed and share their completion state across the draw and presentation threads.
 - [0031](patches/osu-framework/0031-clock-steering.patch) Bound small drift corrections on interpolated clocks.
 - [0032](patches/osu-framework/0032-linux-sdl-audio.patch) Connect the audio thread, sample scheduling, song clock and diagnostic logs to the bundled SDL3 engine.
+- [0033](patches/osu-framework/0033-sdl-audio-update-rate.patch) Reduce the wait for newly queued samples on the active SDL audio thread.
 
 ### SDL
 
@@ -159,6 +160,8 @@ Every measured number came from my setup, during my profiling while running the 
 - [0024](patches/osu/0024-mania-hold-note-optimizations.patch) Flatten `DrawableHoldNote` container hierarchy with cached layout geometry and lazy sliding samples, disable non-positional input traversal on `DrawableHoldNoteHead` and `DrawableHoldNoteTail`, consolidate `LegacyBodyPiece` and `LegacyNotePiece` animations onto shared `Column` hold lights, replace LINQ lookups in `OrderedHitPolicy` with allocation-free `HitObjectContainer` helpers, and cache current-time positions and interval indices in `SequentialScrollAlgorithm`.
 - [0025](patches/osu/0025-fractional-input-and-clock.patch) Keep fractional input times instead of rounding live presses and releases to milliseconds. Steer the Linux song clock toward the estimated output position.
 - [0026](patches/osu/0026-schedule-live-hitsounds.patch) Pass input capture timestamps to the mixer during live input dispatch.
+- [0027](patches/osu/0027-virtualise-large-editor-selections.patch) Keep bulk selections in the editor model while recycling offscreen visuals.
+- [0028](patches/osu/0028-schedule-gameplay-samples.patch) Carry gameplay step timestamps to the mixer for sounds triggered during updates.
 
 ## Licence and trademark
 
