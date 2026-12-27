@@ -39,6 +39,14 @@ struct OutputWindow {
     }
 };
 OutputWindow outputWindow;
+int pipewirePeriodFrames = 0;
+
+void setMusicPeriod(int frames) {
+    std::lock_guard lock(gate);
+    pipewirePeriodFrames = frames;
+    for (auto &[id, v] : voices)
+        if (v.referenceMs > 0) v.setMusicBuffer(v.referenceMs, frames);
+}
 
 void initialise() {
     std::call_once(init, [] {
@@ -142,7 +150,7 @@ API const char *LazerAudioReport() {
     static thread_local char report[512];
     const char *driver = SDL_GetCurrentAudioDriver();
     double position = 0, rate = 0;
-    int tracks = 0;
+    int tracks = 0, musicFrames = 0;
     double elapsedMs = 0, submittedMs = 0;
     {
         std::lock_guard lock(gate);
@@ -155,6 +163,7 @@ API const char *LazerAudioReport() {
         for (auto &[id, bus] : buses) for (int key : bus.members) {
             const auto &v = voices.at(key);
             if (v.sample || !v.active()) continue;
+            if (v.music) musicFrames = std::max(musicFrames, v.music->frames);
             if (++tracks == 1) {
                 position = v.audible(t) * 1000 / v.clip->rate;
                 rate = v.freq * v.tempo * (v.reverse ? -1 : 1);
@@ -163,10 +172,10 @@ API const char *LazerAudioReport() {
     }
     snprintf(report, sizeof(report), "SDL3/FFmpeg %s driver=%s device=%d rate=%d period_ms=%.3f estimated_output_ms=%.3f extra_ms=%.3f "
              "callbacks=%llu samples=%llu spaced=%llu tracks=%d song_ms=%.3f speed=%.3f mix_cpu_pct=%.2f "
-             "window_ms=%.3f submitted_ms=%.3f shortfall_ms=%.3f failed_writes=%llu",
+             "window_ms=%.3f submitted_ms=%.3f shortfall_ms=%.3f failed_writes=%llu song_queue_frames=%d",
              av_version_info(), driver ? driver : "none", int(current), hz, period * 1000, latency * 1000, extraLatency * 1000,
              (unsigned long long)callbacks, (unsigned long long)hits, (unsigned long long)spaced, tracks, position, rate, double(cpu),
-             elapsedMs, submittedMs, elapsedMs - submittedMs, (unsigned long long)failedWrites);
+             elapsedMs, submittedMs, elapsedMs - submittedMs, (unsigned long long)failedWrites, musicFrames);
     return report;
 }
 API int BASS_ErrorGetCode() { return error; }
@@ -185,6 +194,7 @@ API int BASS_Init(int i, int, int, void *, void *) {
     ++outputGeneration;
     if (i == 0) {
         period = latency = 0.;
+        setMusicPeriod(0);
         silent = std::jthread([](std::stop_token stop) {
             auto next = std::chrono::steady_clock::now();
             while (!stop.stop_requested()) {
@@ -202,6 +212,9 @@ API int BASS_Init(int i, int, int, void *, void *) {
         SDL_AudioSpec actual{};
         period = SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &actual, &frames) && actual.freq > 0
             ? frames / double(actual.freq) : 128. / hz;
+        const char *driver = SDL_GetCurrentAudioDriver();
+        setMusicPeriod(driver && std::string_view(driver) == "pipewire" && frames > 0 && actual.freq > 0
+            ? int(std::lround(period * hz)) : 0);
         latency = period + extraLatency;
         if (!SDL_ResumeAudioStreamDevice(stream)) { closeOutput(); error = 3; return 0; }
     }
@@ -316,7 +329,7 @@ API int BASS_ChannelIsActive(int id) {
     std::lock_guard lock(gate);
     auto *v = voice(id);
     if (!v) return buses.contains(id);
-    return !v->ended || now() < v->endTime;
+    return !v->completed(now());
 }
 API int BASS_ChannelSetPosition(int id, int64_t bytes, int) {
     std::lock_guard lock(gate);
@@ -359,7 +372,11 @@ API int BASS_Mixer_ChannelFlags(int id, int flags, int mask) {
     std::lock_guard lock(gate);
     auto *v = voice(id);
     if (!v) return -1;
-    if ((mask & flags & pause_bit) && v->active()) v->seek(v->audible(now()));
+    if ((mask & flags & pause_bit) && v->active()) {
+        // Preserve the music queue across a pause. A real seek clears it.
+        if (v->music) v->used = 0;
+        else v->seek(v->audible(now()));
+    }
     return v->mixFlags = (v->mixFlags & ~mask) | (flags & mask);
 }
 API int BASS_Mixer_StreamGetChannels(int id, int *out, int count) {
@@ -381,11 +398,15 @@ API void LazerScheduleDelayed(int id, double age, int delayMs) {
 API void LazerSchedule(int id, double age) {
     LazerScheduleDelayed(id, age, 0);
 }
+API void LazerGameplayMusicBuffer(int id, int referenceMs) {
+    std::lock_guard lock(gate);
+    if (auto *v = voice(id)) v->setMusicBuffer(referenceMs, pipewirePeriodFrames);
+}
 API int LazerTrackState(int id, double restart) {
     std::lock_guard lock(gate);
     if (auto *v = voice(id)) {
         v->restart = std::isfinite(restart) ? restart * v->clip->rate / 1000 : 0;
-        return v->ended && now() >= v->endTime;
+        return v->completed(now());
     }
     return 0;
 }

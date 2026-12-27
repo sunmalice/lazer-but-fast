@@ -1,0 +1,75 @@
+From dfb570f095bdae827a0263ac68a3b711fa12ef90 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:39:04 +0300
+Subject: [PATCH] Share the original device buffer request with SDL gameplay
+ tracks
+
+---
+ osu.Framework/Audio/AudioManager.cs    |  4 +++-
+ osu.Framework/Audio/SdlAudio.cs        |  3 +++
+ osu.Framework/Audio/Track/TrackBass.cs | 16 ++++++++++++++++
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/osu.Framework/Audio/AudioManager.cs b/osu.Framework/Audio/AudioManager.cs
+index 4815283..cd614ff 100644
+--- a/osu.Framework/Audio/AudioManager.cs
++++ b/osu.Framework/Audio/AudioManager.cs
+@@ -58,6 +58,8 @@ public class AudioManager : AudioCollectionManager<AudioComponent>
+         /// </summary>
+         private readonly AudioThread thread;
+
++        internal const int DEFAULT_DEVICE_BUFFER_MS = 10;
++
+         /// <summary>
+         /// The global mixer which all tracks are routed into by default.
+         /// </summary>
+@@ -417,7 +419,7 @@ protected virtual bool InitBass(int device)
+             else
+             {
+                 // reduce latency to a known sane minimum.
+-                Bass.DeviceBufferLength = 10;
++                Bass.DeviceBufferLength = DEFAULT_DEVICE_BUFFER_MS;
+             }
+
+             // These two likely don't have any effect because we set StreamSystem.NoBuffer on audio streams.
+diff --git a/osu.Framework/Audio/SdlAudio.cs b/osu.Framework/Audio/SdlAudio.cs
+index 71d7f2f..0e6ad0b 100644
+--- a/osu.Framework/Audio/SdlAudio.cs
++++ b/osu.Framework/Audio/SdlAudio.cs
+@@ -36,6 +36,9 @@ public static class SdlAudio
+         [DllImport(library, EntryPoint = "LazerScheduleDelayed")]
+         internal static extern void Schedule(int channel, double secondsSinceCapture, int delayMilliseconds);
+
++        [DllImport(library, EntryPoint = "LazerGameplayMusicBuffer")]
++        internal static extern void SetGameplayMusicBuffer(int channel, int referenceBufferMilliseconds);
++
+         [DllImport(library, EntryPoint = "LazerTrackState")]
+         internal static extern int TrackState(int channel, double restartMilliseconds);
+
+diff --git a/osu.Framework/Audio/Track/TrackBass.cs b/osu.Framework/Audio/Track/TrackBass.cs
+index 8821dfb..1920c58 100644
+--- a/osu.Framework/Audio/Track/TrackBass.cs
++++ b/osu.Framework/Audio/Track/TrackBass.cs
+@@ -293,6 +293,22 @@ public override void Start()
+             StartAsync().WaitSafely();
+         }
+
++        /// <summary>
++        /// Give gameplay music its own queue based on the original device buffer request.
++        /// This leaves the SDL device period and all sample channels alone.
++        /// </summary>
++        public void SetGameplayMusicBuffer(bool enabled)
++        {
++            if (!SdlAudio.Enabled || !AcceptingActions)
++                return;
++
++            EnqueueAction(() =>
++            {
++                if (activeStream != 0)
++                    SdlAudio.SetGameplayMusicBuffer(activeStream, enabled ? AudioManager.DEFAULT_DEVICE_BUFFER_MS : 0);
++            });
++        }
++
+         public override Task StartAsync() => EnqueueAction(() =>
+         {
+             if (startInternal())

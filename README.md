@@ -128,6 +128,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0033](patches/osu-framework/0033-sdl-audio-update-rate.patch) Reduce the wait for newly queued samples on the active SDL audio thread.
 - [0034](patches/osu-framework/0034-direct-sdl-file-input.patch) Avoid redundant file buffering while indexing SDL tracks.
 - [0035](patches/osu-framework/0035-sdl-sample-deadlines.patch) Pass the selected hitsound target and input capture time to the mixer.
+- [0036](patches/osu-framework/0036-gameplay-music-buffer.patch) Share the original device buffer request with the SDL gameplay track.
 
 ### SDL
 
@@ -168,6 +169,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0030](patches/osu/0030-editor-clipboard-and-overview.patch) Copy authored hit objects directly and retain selection bounds and markers across the map.
 - [0031](patches/osu/0031-restore-song-clock-recovery.patch) Use the original song clock recovery curve alongside timestamped input and SDL sample scheduling.
 - [0032](patches/osu/0032-audio-alignment.patch) Separate playfield hitsound delay from song timing and report effective offsets.
+- [0033](patches/osu/0033-original-song-buffering.patch) Add an independent song buffering option for gameplay on PipeWire.
 
 ## Licence and trademark
 

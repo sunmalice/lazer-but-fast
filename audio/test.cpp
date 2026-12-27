@@ -13,7 +13,71 @@ static std::shared_ptr<Clip> impulse() {
     return pcm;
 }
 
+static void testMusicBuffer() {
+    int bus = BASS_Mixer_StreamCreate(hz, 2, 0);
+    int song = addVoice(impulse(), false, 0);
+    int hit = addVoice(impulse(), true, 0);
+    BASS_Mixer_StreamAddChannel(bus, song, 0);
+    BASS_Mixer_StreamAddChannel(bus, hit, 0);
+    float out[block * 2]{};
+    auto &v = *voice(song);
+
+    // Check device changes and simultaneous attacks on a shared output bus.
+    setMusicPeriod(64);
+    LazerGameplayMusicBuffer(song, 10);
+    LazerGameplayMusicBuffer(hit, 10);
+    assert(!voice(hit)->music);
+    for (int periodFrames : {64, 128, 256, 512, 0, 64}) {
+        setMusicPeriod(periodFrames);
+        v.seek(0);
+        voice(hit)->seek(0);
+        int target = periodFrames > 0 ? std::max(0, 256 - periodFrames) : 0;
+        assert((v.music ? v.music->frames : 0) == target);
+        mix(out, block, 2.);
+        for (int i = 0; i < block; ++i) {
+            float expected = (i == 0 ? .25f : 0) + (i == target ? .25f : 0);
+            assert(out[2 * i] == expected && out[2 * i + 1] == expected);
+        }
+        assert(std::abs(v.audible(2. + 120. / hz) - 120) < .001);
+    }
+    BASS_StreamFree(hit);
+
+    // Real seeks discard previously prepared samples, ordinary pauses retain them.
+    v.seek(0);
+    mix(out, 64, 3.);
+    v.seek(1000);
+    mix(out, block, 4.);
+    assert(std::all_of(out, out + block * 2, [](float x) { return x == 0; }));
+    v.seek(0);
+    mix(out, 64, 5.);
+    BASS_Mixer_ChannelFlags(song, pause_bit, pause_bit);
+    mix(out, 256, 6.);
+    assert(v.pos == 64 && v.music->cursor == 64);
+    BASS_Mixer_ChannelFlags(song, 0, pause_bit);
+    mix(out, 256, 7.);
+    assert(out[2 * 128] == .25f);
+
+    // Drain the final frame on a non-aligned boundary before reporting completion.
+    v.clip->pcm.back() = .125f;
+    v.seek(hz - 3);
+    mix(out, 64, 8.);
+    assert(v.ended && v.hasTail() && v.active() && !v.completed(9.));
+    mix(out, 130, 8. + 64. / hz);
+    assert(v.active() && v.music->tail == 1);
+    mix(out, 64, 8. + 194. / hz);
+    assert(out[0] == .125f && !v.active() && v.completed(9.));
+    assert(std::abs(v.endTime - 8. - 195. / hz) < 1e-8);
+    v.seek(0);
+    LazerGameplayMusicBuffer(song, 0);
+    mix(out, 64, 10.);
+    assert(out[0] == .25f && !v.music);
+    BASS_StreamFree(song);
+    BASS_StreamFree(bus);
+    setMusicPeriod(0);
+}
+
 int main(int argc, char **argv) {
+    testMusicBuffer();
     // A 600 ms output deficit in two seconds must appear in diagnostics.
     OutputWindow w;
     w.observe(1, 120, 10.);
@@ -187,5 +251,5 @@ int main(int argc, char **argv) {
     BASS_ChannelRemoveFX(bus, fx);
     BASS_StreamFree(id);
     BASS_StreamFree(bus);
-    std::cout << "Passed decoding, PCM samples, indexed playback, FFT, invalid data, fractional scheduling, delayed hitsounds, output clock, seek, tempo, reverse, loop and filter tests\n";
+    std::cout << "Passed decoding, PCM samples, indexed playback, FFT, invalid data, fractional scheduling, delayed hitsounds, independent song buffering, output clock, seek, tempo, reverse, loop and filter tests\n";
 }

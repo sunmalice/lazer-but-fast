@@ -3,6 +3,7 @@
 #include "decoder.hpp"
 #include <SDL3/SDL.h>
 #include <SoundTouch.h>
+#include <bit>
 #include <map>
 #include <numbers>
 #include <mutex>
@@ -27,6 +28,29 @@ struct Anchor {
     }
 };
 
+// Keep the low-latency device period for live samples. For gameplay music,
+// reproduce the power-of-two graph quantum observed with the original device
+// request. The device itself already supplies one period of that queue.
+struct MusicQueue {
+    std::array<float, block * 2> pcm{};
+    int frames = 0, cursor = 0, tail = 0;
+
+    static int capacity(int referenceMs, int periodFrames) {
+        if (referenceMs <= 0 || periodFrames <= 0) return 0;
+        unsigned request = unsigned(std::min<int64_t>(block, int64_t(referenceMs) * hz / 1000));
+        return std::max(0, int(std::bit_floor(request)) - periodFrames);
+    }
+    void reset() {
+        cursor = tail = 0;
+        std::fill_n(pcm.data(), frames * 2, 0.f);
+    }
+    void push(float *dst, float left, float right) {
+        dst[0] += std::exchange(pcm[2 * cursor], left);
+        dst[1] += std::exchange(pcm[2 * cursor + 1], right);
+        if (++cursor == frames) cursor = 0;
+    }
+};
+
 struct Voice {
     std::shared_ptr<Clip> clip;
     void (*onFree)(int, int, int, void *) = nullptr;
@@ -44,7 +68,26 @@ struct Voice {
     double feed = 0;
     bool drained = false;
     int stride() const { return bytes * clip->channels; }
-    bool active() const { return mixer && !(mixFlags & pause_bit) && !ended; }
+    int referenceMs = 0;
+    std::unique_ptr<MusicQueue> music;
+
+    // Called on the control thread, never allocate or resize inside render().
+    void setMusicBuffer(int ms, int periodFrames) {
+        if (sample) return;
+        referenceMs = ms;
+        int frames = MusicQueue::capacity(ms, periodFrames);
+        if (frames == 0) {
+            music.reset();
+            return;
+        }
+        if (music && music->frames == frames) return;
+        music = std::make_unique<MusicQueue>();
+        music->frames = frames;
+    }
+
+    bool hasTail() const { return music && music->tail > 0; }
+    bool active() const { return mixer && !(mixFlags & pause_bit) && (!ended || hasTail()); }
+    bool completed(double t) const { return ended && !hasTail() && t >= endTime; }
 
     double audible(double t) const {
         if (!used || sample) return pos;
@@ -65,6 +108,7 @@ struct Voice {
         clip->request(int64_t(pos));
         ended = false;
         used = 0;
+        if (music) music->reset();
         resetStretch();
     }
     void setTempo(double value) {
@@ -97,7 +141,7 @@ struct Voice {
         float left = volume * (1 - std::max(0.f, pan)), right = volume * (1 + std::min(0.f, pan));
         double step = (reverse ? -1 : 1) * freq * clip->rate / hz;
         float pcm[block * 2];
-        while (n > 0) {
+        while (n > 0 && !ended) {
             double remain = reverse ? pos : clip->frames() - pos;
             int count = int(std::min(double(n), std::ceil(std::max(0., remain) / (std::abs(step) * tempo))));
             if (count > 0) {
@@ -142,9 +186,14 @@ struct Voice {
                     std::fill(pcm + 2 * produced, pcm + 2 * count, 0.f);
                     pos += count * step * tempo;
                 }
-                for (int i = 0; i < count; ++i) {
-                    *bus++ += pcm[2 * i] * left;
-                    *bus++ += pcm[2 * i + 1] * right;
+                if (music) {
+                    for (int i = 0; i < count; ++i, bus += 2)
+                        music->push(bus, pcm[2 * i] * left, pcm[2 * i + 1] * right);
+                } else {
+                    for (int i = 0; i < count; ++i) {
+                        *bus++ += pcm[2 * i] * left;
+                        *bus++ += pcm[2 * i + 1] * right;
+                    }
                 }
                 start += count / double(hz);
                 n -= count;
@@ -157,9 +206,17 @@ struct Voice {
                     pos = reverse ? 0 : clip->frames();
                     ended = true;
                     endTime = start;
+                    if (music) music->tail = music->frames;
                     break;
                 }
             }
+        }
+        // Render the last queued frames before notifying the gameplay clock.
+        if (hasTail()) {
+            int take = std::min(n, music->tail);
+            for (int i = 0; i < take; ++i, bus += 2) music->push(bus, 0, 0);
+            music->tail -= take;
+            endTime = start + take / double(hz);
         }
     }
 };
