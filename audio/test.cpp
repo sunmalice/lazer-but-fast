@@ -14,6 +14,17 @@ static std::shared_ptr<Clip> impulse() {
 }
 
 int main(int argc, char **argv) {
+    // A 600 ms output deficit in two seconds must appear in diagnostics.
+    OutputWindow w;
+    w.observe(1, 120, 10.);
+    assert(w.elapsedMs == 0 && w.submittedMs == 0);
+    w.observe(1, 120 + 2 * hz, 12.);
+    assert(w.elapsedMs == 2000 && w.submittedMs == 2000);
+    w.observe(1, 120 + 2 * hz + 67200, 14.);
+    assert(w.elapsedMs - w.submittedMs == 600);
+    w.observe(2, 200000, 30.);
+    assert(w.elapsedMs == 0 && w.submittedMs == 0);
+
     // Decode test tones supplied by test.sh through the same memory path as samples.
     for (int i = 1; i < argc; ++i) {
         std::ifstream file(argv[i], std::ios::binary);
@@ -69,18 +80,10 @@ int main(int argc, char **argv) {
     assert(out[0] == .25f && out[1] == .25f && out[36] == .25f && out[37] == .25f);
     assert(hits == 2 && spaced == 1);
     // Two samples triggered at the same instant share the exact song frame.
-    clockLead = calibratedLead(64. / hz);
-    for (int quantum : {32, 64, 128, 256}) {
-        auto cycle = quantum / double(hz);
-        assert(std::abs(calibratedLead(cycle) * hz - 32) < 1e-10);
-        assert(calibratedLead(cycle) <= cycle);
-    }
-    assert(calibratedLead(0) == 0);
-    assert(calibratedLead(16. / hz) == 16. / hz);
     voice(a)->seek(0);
     voice(b)->seek(0);
     voice(a)->pending = voice(b)->pending = true;
-    voice(a)->requested = voice(b)->requested = 2.5 - clockLead + 17. / hz;
+    voice(a)->requested = voice(b)->requested = 2.5 + 17. / hz;
     mix(out, 64, 2.5);
     assert(out[0] == 0 && out[34] == .5f && out[35] == .5f);
     voice(a)->seek(0);
@@ -95,8 +98,8 @@ int main(int argc, char **argv) {
         voice(b)->seek(0);
         LazerScheduleDelayed(a, .001, 15);
         LazerSchedule(b, 0);
-        voice(a)->requested = 3. - clockLead - .001;
-        voice(b)->requested = 3. - clockLead;
+        voice(a)->requested = 3. - .001;
+        voice(b)->requested = 3.;
         constexpr int target = 14 * (hz / 1000);
         for (int i = 0; i <= target; i += quantum) {
             mix(out, quantum, 3. + i / double(hz));
@@ -108,7 +111,7 @@ int main(int argc, char **argv) {
     }
     voice(a)->seek(0);
     LazerScheduleDelayed(a, 0, 4);
-    voice(a)->requested = 4. - clockLead;
+    voice(a)->requested = 4.;
     mix(out, 192, 4.);
     assert(voice(a)->pos == 0 && voice(a)->delayFrames == 0);
     mix(out, 64, 4.01);
@@ -121,7 +124,7 @@ int main(int argc, char **argv) {
     assert(out[0] == .25f); // already late
     voice(a)->seek(0);
     LazerScheduleDelayed(a, 0, 40);
-    voice(a)->requested = 6. - clockLead;
+    voice(a)->requested = 6.;
     mix(out, 64, 6.);
     assert(voice(a)->delayFrames > 0);
     BASS_Mixer_ChannelFlags(a, pause_bit, pause_bit);
@@ -132,27 +135,24 @@ int main(int argc, char **argv) {
     BASS_Mixer_ChannelFlags(a, 0, pause_bit);
     mix(out, 64, 6.1);
     assert(out[0] == .25f); // replay clears the old delay
-    clockLead = 0;
     BASS_StreamFree(a);
     BASS_StreamFree(b);
 
     int id = addVoice(pcm, false, 0);
     auto &track = *voice(id);
     BASS_Mixer_StreamAddChannel(bus, id, 0);
-    clockLead = calibratedLead(64. / hz);
     mix(out, 64, 2.);
-    assert(std::abs(track.audible(2.) - 32.) < .001);
+    assert(std::abs(track.audible(2.) - 0.) < .001);
     assert(std::abs(track.audible(2.1) - 64.) < .001); // never predict unsubmitted samples
     // Reading the clock at callback time must use the previous span. The new
     // block starts one period later and is not yet audible.
     mix(out, 64, 2. + 64. / hz);
-    assert(std::abs(track.audible(2. + 16. / hz) - 48.) < .001);
-    assert(std::abs(track.audible(2. + 32. / hz) - 64.) < .001);
-    assert(std::abs(track.audible(2. + 48. / hz) - 80.) < .001);
+    assert(std::abs(track.audible(2. + 16. / hz) - 16.) < .001);
+    assert(std::abs(track.audible(2. + 32. / hz) - 32.) < .001);
+    assert(std::abs(track.audible(2. + 48. / hz) - 48.) < .001);
     assert(std::abs(track.audible(2.1) - 128.) < .001);
     track.seek(0);
     assert(track.audible(2.1) == 0);
-    clockLead = 0;
     for (int i = 0; i < 160; ++i) mix(out, 32, 2.1 + i * 32. / hz);
     assert(std::abs(track.audible(2.1 + 320. / hz) - 320) < .001);
     track.seek(0);

@@ -17,16 +17,6 @@ inline double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// With the same PipeWire graph quantum on both clients, original lazer's
-// captured song trails its native clock by one graph cycle plus ~32 frames
-// (64/128/256-frame runs at 48 kHz). The callback already timestamps the
-// output period and SDL queue. Only the residual belongs in this clock.
-// Never advance beyond a block the mixer actually submitted.
-inline double calibratedLead(double seconds) {
-    return std::clamp(seconds, 0., 32. / hz);
-}
-inline std::atomic<double> clockLead{0};
-
 // A playout anchor describes one span of the queued audio, including its speed at mix time.
 // This keeps a seek, rate change or callback boundary from moving the reported clock early.
 struct Anchor {
@@ -58,7 +48,6 @@ struct Voice {
 
     double audible(double t) const {
         if (!used || sample) return pos;
-        t += clockLead.load(std::memory_order_relaxed);
         for (unsigned n = 1; n <= used; ++n) {
             const auto &a = history[(head - n) % history.size()];
             if (t >= a.start || n == used)
@@ -236,14 +225,12 @@ inline std::atomic<uint64_t> callbacks{0}, hits{0}, spaced{0};
 // has already been submitted, start at frame zero and preserve relative spacing.
 inline void mix(float *out, int frames, double start) {
     std::lock_guard lock(gate);
-    double first = INFINITY;
+    double first = start;
     for (auto &[id, bus] : buses)
         for (int key : bus.members) {
             auto &v = voices.at(key);
             if (v.pending && !v.delayFrames && v.active()) first = std::min(first, v.requested);
         }
-    double lead = clockLead.load(std::memory_order_relaxed);
-    if (lead > 0) first = std::min(first, start - lead);
     float temp[2 * block];
     for (int offset = 0; offset < frames; offset += block) {
         int n = std::min(block, frames - offset);
@@ -260,7 +247,7 @@ inline void mix(float *out, int frames, double start) {
                         // Resolve the target against the song timeline once, including time
                         // already spent dispatching the input and queueing the audio buffer.
                         // Then count actual output frames across callbacks, even if they jitter.
-                        double elapsed = (start - lead - v.requested) * hz;
+                        double elapsed = (start - v.requested) * hz;
                         v.delayFrames -= int(std::round(std::clamp(elapsed, 0., double(v.delayFrames))));
                     } else {
                         // Preserve the relative spacing of simultaneous immediate requests.

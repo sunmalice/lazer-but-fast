@@ -19,14 +19,36 @@ std::once_flag init;
 std::mutex devices;
 std::set<std::string> names;
 std::atomic<double> extraLatency{0};
+std::atomic<uint64_t> outputFrames{0}, failedWrites{0}, outputGeneration{0};
+
+// Count accepted frames, not requested device periods. The SDL callback size
+// can change. Observe this only from diagnostics and never steer gameplay with it.
+struct OutputWindow {
+    uint64_t generation = 0, frames = 0;
+    double time = 0, elapsedMs = 0, submittedMs = 0;
+    void observe(uint64_t deviceGeneration, uint64_t total, double t) {
+        if (generation == deviceGeneration && time > 0 && t >= time && total >= frames) {
+            elapsedMs = (t - time) * 1000;
+            submittedMs = (total - frames) * 1000. / hz;
+        } else {
+            elapsedMs = submittedMs = 0;
+        }
+        generation = deviceGeneration;
+        time = t;
+        frames = total;
+    }
+};
+OutputWindow outputWindow;
 
 void initialise() {
     std::call_once(init, [] {
         av_log_set_level(AV_LOG_ERROR);
         SDL_InitSubSystem(SDL_INIT_AUDIO);
         const char *driver = SDL_GetCurrentAudioDriver();
+        // A 32-frame period caused missed callbacks and slowed real gameplay on
+        // PipeWire under load. Keep the explicit SDL environment override.
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
-                                driver && std::string_view(driver) == "pipewire" ? "32" : "128", SDL_HINT_DEFAULT);
+                                driver && std::string_view(driver) == "pipewire" ? "64" : "128", SDL_HINT_DEFAULT);
         if (auto *s = std::getenv("OSU_SDL_AUDIO_EXTRA_MS")) {
             double ms = std::strtod(s, nullptr);
             if (std::isfinite(ms)) extraLatency = std::clamp(ms, 0., 100.) / 1000;
@@ -68,7 +90,11 @@ void SDLCALL fill(void *, SDL_AudioStream *s, int additional, int) {
     for (int i = 0; i < total; i += 4096) {
         int count = std::min(total - i, 4096);
         mix(data, count, begin + delay + i / double(hz));
-        if (!SDL_PutAudioStreamData(s, data, count * stride)) break;
+        if (!SDL_PutAudioStreamData(s, data, count * stride)) {
+            failedWrites.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        outputFrames.fetch_add(count, std::memory_order_relaxed);
     }
     cpu = cpu * .95f + float((now() - begin) * hz / total * 5);
     ++callbacks;
@@ -117,9 +143,15 @@ API const char *LazerAudioReport() {
     const char *driver = SDL_GetCurrentAudioDriver();
     double position = 0, rate = 0;
     int tracks = 0;
+    double elapsedMs = 0, submittedMs = 0;
     {
         std::lock_guard lock(gate);
         double t = now();
+        if (current > 0) {
+            outputWindow.observe(outputGeneration.load(), outputFrames.load(std::memory_order_relaxed), t);
+            elapsedMs = outputWindow.elapsedMs;
+            submittedMs = outputWindow.submittedMs;
+        }
         for (auto &[id, bus] : buses) for (int key : bus.members) {
             const auto &v = voices.at(key);
             if (v.sample || !v.active()) continue;
@@ -129,10 +161,12 @@ API const char *LazerAudioReport() {
             }
         }
     }
-    snprintf(report, sizeof(report), "SDL3/FFmpeg %s driver=%s device=%d rate=%d period_ms=%.3f estimated_output_ms=%.3f extra_ms=%.3f clock_lead_ms=%.3f "
-             "callbacks=%llu samples=%llu spaced=%llu tracks=%d song_ms=%.3f speed=%.3f mix_cpu_pct=%.2f",
-             av_version_info(), driver ? driver : "none", int(current), hz, period * 1000, latency * 1000, extraLatency * 1000, clockLead * 1000,
-             (unsigned long long)callbacks, (unsigned long long)hits, (unsigned long long)spaced, tracks, position, rate, double(cpu));
+    snprintf(report, sizeof(report), "SDL3/FFmpeg %s driver=%s device=%d rate=%d period_ms=%.3f estimated_output_ms=%.3f extra_ms=%.3f "
+             "callbacks=%llu samples=%llu spaced=%llu tracks=%d song_ms=%.3f speed=%.3f mix_cpu_pct=%.2f "
+             "window_ms=%.3f submitted_ms=%.3f shortfall_ms=%.3f failed_writes=%llu",
+             av_version_info(), driver ? driver : "none", int(current), hz, period * 1000, latency * 1000, extraLatency * 1000,
+             (unsigned long long)callbacks, (unsigned long long)hits, (unsigned long long)spaced, tracks, position, rate, double(cpu),
+             elapsedMs, submittedMs, elapsedMs - submittedMs, (unsigned long long)failedWrites);
     return report;
 }
 API int BASS_ErrorGetCode() { return error; }
@@ -148,8 +182,9 @@ API int BASS_Init(int i, int, int, void *, void *) {
     auto id = device(i);
     if (!id) { error = 23; return 0; }
     closeOutput();
+    ++outputGeneration;
     if (i == 0) {
-        period = latency = clockLead = 0.;
+        period = latency = 0.;
         silent = std::jthread([](std::stop_token stop) {
             auto next = std::chrono::steady_clock::now();
             while (!stop.stop_requested()) {
@@ -167,10 +202,6 @@ API int BASS_Init(int i, int, int, void *, void *) {
         SDL_AudioSpec actual{};
         period = SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &actual, &frames) && actual.freq > 0
             ? frames / double(actual.freq) : 128. / hz;
-        const char *driver = SDL_GetCurrentAudioDriver();
-        const char *timing = std::getenv("OSU_SDL_AUDIO_TIMING");
-        bool calibrated = driver && std::string_view(driver) == "pipewire" && !(timing && std::string_view(timing) == "raw");
-        clockLead = calibrated ? calibratedLead(period) : 0.;
         latency = period + extraLatency;
         if (!SDL_ResumeAudioStreamDevice(stream)) { closeOutput(); error = 3; return 0; }
     }

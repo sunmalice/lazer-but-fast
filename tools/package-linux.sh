@@ -36,10 +36,6 @@ for suffix in dll pdb xml; do
 done
 
 bin="$root/usr/bin"
-# Optional offline calibration data stays in the local package. Never ship this in a public release.
-if [[ -n ${LAZER_AUDIO_PROFILE:-} ]]; then
-    install -m 644 -- "$LAZER_AUDIO_PROFILE" "$bin/beatmap-audio.tsv"
-fi
 ruleset_dir=$(realpath "$game/../../../..")
 for rule in Osu Catch Taiko Mania; do
     project="osu.Game.Rulesets.$rule"

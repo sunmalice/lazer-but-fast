@@ -167,7 +167,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0029](patches/osu/0029-prepare-first-hit.patch) Prepare the first-hit code path during load, queue audio before skin animations and log grouped hit errors.
 - [0030](patches/osu/0030-editor-clipboard-and-overview.patch) Copy authored hit objects directly and retain selection bounds and markers across the map.
 - [0031](patches/osu/0031-restore-song-clock-recovery.patch) Use the original song clock recovery curve alongside timestamped input and SDL sample scheduling.
-- [0032](patches/osu/0032-audio-alignment.patch) Separate playfield hitsound delay from song timing, support optional local calibration and report effective offsets.
+- [0032](patches/osu/0032-audio-alignment.patch) Separate playfield hitsound delay from song timing and report effective offsets.
 
 ## Licence and trademark
 
