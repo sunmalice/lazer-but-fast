@@ -1,0 +1,306 @@
+From fb0c67d399fb9a02aeadb9e58a73a4c939e1a3ea Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:12:10 +0300
+Subject: [PATCH] Add independent hitsound timing and reversible local beatmap
+ calibration
+
+---
+ osu.Game/Beatmaps/BeatmapAudioCalibration.cs  | 67 +++++++++++++++++++
+ osu.Game/Beatmaps/FramedBeatmapClock.cs       | 23 ++++++-
+ osu.Game/Configuration/OsuConfigManager.cs    |  4 ++
+ .../Settings/Sections/Audio/OffsetSettings.cs | 11 +++
+ .../Settings/Sections/Audio/VolumeSettings.cs | 13 ++++
+ .../Rulesets/UI/PlayfieldHitSamplePlayer.cs   |  8 ++-
+ .../Screens/Play/GameplayClockContainer.cs    |  3 +
+ osu.Game/Screens/Play/Player.cs               |  6 +-
+ 8 files changed, 131 insertions(+), 4 deletions(-)
+ create mode 100644 osu.Game/Beatmaps/BeatmapAudioCalibration.cs
+
+diff --git a/osu.Game/Beatmaps/BeatmapAudioCalibration.cs b/osu.Game/Beatmaps/BeatmapAudioCalibration.cs
+new file mode 100644
+index 0000000..a47c598
+--- /dev/null
++++ b/osu.Game/Beatmaps/BeatmapAudioCalibration.cs
+@@ -0,0 +1,67 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.Globalization;
++using System.IO;
++using System.Linq;
++using osu.Framework.Audio;
++
++namespace osu.Game.Beatmaps
++{
++    /// <summary>
++    /// Optional local measurements keyed by the exact chart, audio file and online offset.
++    /// No analysis during playback and no changes to the beatmap database.
++    /// </summary>
++    internal static class BeatmapAudioCalibration
++    {
++        private readonly record struct Entry(string AudioHash, short OnlineOffset, int Correction);
++
++        private static readonly Dictionary<string, Entry> entries = load();
++
++        public static bool Available => entries.Count > 0;
++
++        public static int GetCorrection(BeatmapInfo? info)
++        {
++            if (!Available || info?.BeatmapSet == null || !entries.TryGetValue(info.Hash, out var entry)
++                || info.BeatmapSet.OnlineOffset != entry.OnlineOffset)
++                return 0;
++
++            string? audioHash = info.BeatmapSet.GetFile(info.Metadata.AudioFile)?.File.Hash;
++            return string.Equals(audioHash, entry.AudioHash, StringComparison.OrdinalIgnoreCase) ? entry.Correction : 0;
++        }
++
++        private static Dictionary<string, Entry> load()
++        {
++            var result = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
++            string path = Path.Combine(AppContext.BaseDirectory, "beatmap-audio.tsv");
++
++            if (!SdlAudio.Enabled || !File.Exists(path))
++                return result;
++
++            try
++            {
++                foreach (string line in File.ReadLines(path))
++                {
++                    string[] fields = line.Split('\t');
++                    if (fields.Length != 4 || !isHash(fields[0]) || !isHash(fields[1])
++                        || !short.TryParse(fields[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out short online)
++                        || !int.TryParse(fields[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out int correction)
++                        || correction is < -8 or > 8)
++                        continue;
++
++                    result.TryAdd(fields[0], new Entry(fields[1], online, correction));
++                }
++            }
++            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++            {
++                result.Clear();
++            }
++
++            return result;
++
++            static bool isHash(string s) => s.Length == 64 && s.All(char.IsAsciiHexDigit);
++        }
++    }
++}
+diff --git a/osu.Game/Beatmaps/FramedBeatmapClock.cs b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+index 81e0f43..9454bc2 100644
+--- a/osu.Game/Beatmaps/FramedBeatmapClock.cs
++++ b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+@@ -53,6 +53,18 @@ public partial class FramedBeatmapClock : Component, IFrameBasedClock, IAdjustab
+         private readonly IFrameBasedClock finalClockSource;
+
+         private Bindable<double>? userAudioOffset;
++        private IBindable<bool>? useAudioCalibration;
++        private double manualOffset;
++        private int calibratedOffset;
++
++        internal int AppliedCalibration => manualOffset == 0 && useAudioCalibration?.Value == true ? calibratedOffset : 0;
++
++        private void updateBeatmapOffset()
++        {
++            Debug.Assert(userBeatmapOffsetClock != null);
++            userBeatmapOffsetClock.Offset = manualOffset + AppliedCalibration;
++            MarkClockDiscontinuity();
++        }
+
+         private IDisposable? beatmapOffsetSubscription;
+
+@@ -138,6 +150,12 @@ protected override void LoadComplete()
+                 experimentalAudio = audioManager.UseExperimentalWasapi.GetBoundCopy();
+                 experimentalAudio.BindValueChanged(_ => updatePlatformOffset(), true);
+
++                if (BeatmapAudioCalibration.Available)
++                {
++                    useAudioCalibration = config.GetBindable<bool>(OsuSetting.UseAudioCalibration);
++                    useAudioCalibration.BindValueChanged(_ => updateBeatmapOffset());
++                }
++
+                 // TODO: this doesn't update when using ChangeSource() to change beatmap.
+                 beatmapOffsetSubscription = realm.RegisterForNotifications(
+                     r => r.All<BeatmapInfo>().Where(b => b.ID == beatmap.Value.BeatmapInfo.ID),
+@@ -150,8 +168,9 @@ protected override void LoadComplete()
+                         // doesn't need to match across clients, and changing it would break existing user settings
+                         onlineOffsetClock.Offset = -beatmapInfo?.BeatmapSet?.OnlineOffset ?? 0;
+
+-                        userBeatmapOffsetClock.Offset = beatmapInfo?.UserSettings.Offset ?? 0;
+-                        MarkClockDiscontinuity();
++                        manualOffset = beatmapInfo?.UserSettings.Offset ?? 0;
++                        calibratedOffset = BeatmapAudioCalibration.GetCorrection(beatmapInfo);
++                        updateBeatmapOffset();
+                     });
+             }
+
+diff --git a/osu.Game/Configuration/OsuConfigManager.cs b/osu.Game/Configuration/OsuConfigManager.cs
+index 9da8d7b..946ee67 100644
+--- a/osu.Game/Configuration/OsuConfigManager.cs
++++ b/osu.Game/Configuration/OsuConfigManager.cs
+@@ -104,6 +104,7 @@ protected override void InitialiseDefaults()
+             SetDefault(OsuSetting.VolumeInactive, 0.25, 0, 1, 0.01);
+
+             SetDefault(OsuSetting.HitsoundVolume, 0.6, 0, 1, 0.01);
++            SetDefault(OsuSetting.HitsoundDelay, 0.0, 0, 40, 1);
+
+             SetDefault(OsuSetting.MenuVoice, true);
+             SetDefault(OsuSetting.MenuMusic, true);
+@@ -112,6 +113,7 @@ protected override void InitialiseDefaults()
+             SetDefault(OsuSetting.AudioOffset, 0, -500.0, 500.0, 1);
+
+             SetDefault(OsuSetting.AutomaticallyAdjustBeatmapOffset, false);
++            SetDefault(OsuSetting.UseAudioCalibration, true);
+
+             // Input
+             SetDefault(OsuSetting.MenuCursorSize, 1.0f, 0.5f, 2f, 0.01f);
+@@ -534,5 +536,7 @@ public enum OsuSetting
+         PerformanceExperimentThrottleBassAmplitude,
+         PerformanceExperimentPrePlayFullGC,
+         PerformanceExperimentSkipDiskFlush,
++        HitsoundDelay,
++        UseAudioCalibration,
+     }
+ }
+diff --git a/osu.Game/Overlays/Settings/Sections/Audio/OffsetSettings.cs b/osu.Game/Overlays/Settings/Sections/Audio/OffsetSettings.cs
+index 6be069e..fabd3c7 100644
+--- a/osu.Game/Overlays/Settings/Sections/Audio/OffsetSettings.cs
++++ b/osu.Game/Overlays/Settings/Sections/Audio/OffsetSettings.cs
+@@ -6,6 +6,7 @@
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics;
+ using osu.Framework.Localisation;
++using osu.Game.Beatmaps;
+ using osu.Game.Configuration;
+ using osu.Game.Graphics.UserInterfaceV2;
+ using osu.Game.Localisation;
+@@ -31,6 +32,16 @@ private void load(OsuConfigManager config)
+                     Current = config.GetBindable<bool>(OsuSetting.AutomaticallyAdjustBeatmapOffset),
+                 })
+             };
++
++            if (BeatmapAudioCalibration.Available)
++            {
++                Add(new SettingsItemV2(new FormCheckBox
++                {
++                    Caption = "Use calibrated beatmap offsets",
++                    HintText = "Apply small, measured corrections for matching maps in this build. A manual beatmap offset takes priority.",
++                    Current = config.GetBindable<bool>(OsuSetting.UseAudioCalibration),
++                }));
++            }
+         }
+     }
+ }
+diff --git a/osu.Game/Overlays/Settings/Sections/Audio/VolumeSettings.cs b/osu.Game/Overlays/Settings/Sections/Audio/VolumeSettings.cs
+index 6b660e1..32c7ad2 100644
+--- a/osu.Game/Overlays/Settings/Sections/Audio/VolumeSettings.cs
++++ b/osu.Game/Overlays/Settings/Sections/Audio/VolumeSettings.cs
+@@ -60,6 +60,19 @@ private void load(AudioManager audio, OsuConfigManager config)
+                     PlaySamplesOnAdjust = false,
+                 }),
+             };
++
++            if (SdlAudio.Enabled)
++            {
++                Add(new SettingsItemV2(new FormSliderBar<double>
++                {
++                    Caption = "Hitsound delay",
++                    Current = config.GetBindable<double>(OsuSetting.HitsoundDelay),
++                    KeyboardStep = 1,
++                    LabelFormat = v => $"{v:N0} ms",
++                    TooltipFormat = v => v == 0 ? "Play hitsounds immediately" : $"Target {v:N0} ms after the hit. Song timing stays unchanged.",
++                    PlaySamplesOnAdjust = false,
++                }));
++            }
+         }
+     }
+ }
+diff --git a/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs b/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
+index 71b0174..61b9c6b 100644
+--- a/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
++++ b/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
+@@ -12,6 +12,7 @@
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Lists;
+ using osu.Game.Audio;
++using osu.Game.Configuration;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Screens.Play;
+ using osu.Game.Skinning;
+@@ -29,6 +30,8 @@ internal partial class PlayfieldHitSamplePlayer : SkinReloadableDrawable
+         private readonly MixerAudioContainer audioContainer;
+         private readonly IBindable<bool> samplePlaybackDisabled = new Bindable<bool>();
+
++        private IBindable<double>? hitsoundDelay;
++
+         private readonly Lock sampleLock = new Lock();
+         private readonly HashSet<ISampleInfo> preloadedSamples = new HashSet<ISampleInfo>();
+         private readonly Dictionary<ISampleInfo, ISample?> resolvedSamples = new Dictionary<ISampleInfo, ISample?>();
+@@ -44,8 +47,10 @@ public PlayfieldHitSamplePlayer()
+         }
+
+         [BackgroundDependencyLoader(true)]
+-        private void load(ISamplePlaybackDisabler? samplePlaybackDisabler)
++        private void load(ISamplePlaybackDisabler? samplePlaybackDisabler, OsuConfigManager? config)
+         {
++            hitsoundDelay = config?.GetBindable<double>(OsuSetting.HitsoundDelay);
++
+             if (samplePlaybackDisabler != null)
+                 samplePlaybackDisabled.BindTo(samplePlaybackDisabler.SamplePlaybackDisabled);
+         }
+@@ -137,6 +142,7 @@ public void Play(IEnumerable<HitSampleInfo> samples, double balance, double freq
+                 if (frequency != 1)
+                     channel.Frequency.Value = frequency;
+
++                channel.PlaybackDelayMilliseconds = (int)(hitsoundDelay?.Value ?? 0);
+                 channel.Play();
+                 PlayedCount++;
+             }
+diff --git a/osu.Game/Screens/Play/GameplayClockContainer.cs b/osu.Game/Screens/Play/GameplayClockContainer.cs
+index 4b8c9a7..9281a60 100644
+--- a/osu.Game/Screens/Play/GameplayClockContainer.cs
++++ b/osu.Game/Screens/Play/GameplayClockContainer.cs
+@@ -51,6 +51,9 @@ public partial class GameplayClockContainer : Container, IAdjustableClock, IGame
+         /// </summary>
+         protected readonly FramedBeatmapClock GameplayClock;
+
++        internal double AppliedAudioOffset => GameplayClock.TotalAppliedOffset;
++        internal int AppliedCalibration => GameplayClock.AppliedCalibration;
++
+         protected override Container<Drawable> Content { get; } = new Container { RelativeSizeAxes = Axes.Both };
+
+         /// <summary>
+diff --git a/osu.Game/Screens/Play/Player.cs b/osu.Game/Screens/Play/Player.cs
+index 01f92c0..ac370f8 100644
+--- a/osu.Game/Screens/Play/Player.cs
++++ b/osu.Game/Screens/Play/Player.cs
+@@ -453,6 +453,8 @@ private void load(OsuConfigManager config, OsuGameBase game, CancellationToken c
+             IsBreakTime.BindValueChanged(onBreakTimeChanged, true);
+
+             config.BindWith(OsuSetting.UseResultsV2, useResultsV2);
++            config.BindWith(OsuSetting.AudioOffset, globalAudioOffset);
++            config.BindWith(OsuSetting.HitsoundDelay, hitsoundDelay);
+         }
+
+         protected virtual GameplayClockContainer CreateGameplayClockContainer(WorkingBeatmap beatmap, double gameplayStart) => new MasterGameplayClockContainer(beatmap, gameplayStart);
+@@ -1199,6 +1201,8 @@ protected virtual void StartGameplay()
+                 SkipIntroOverlay.SkipWhenReady();
+         }
+
++        private readonly Bindable<double> globalAudioOffset = new BindableDouble();
++        private readonly Bindable<double> hitsoundDelay = new BindableDouble();
+         private int timingCount;
+         private int timingLate;
+         private double timingSum;
+@@ -1208,7 +1212,7 @@ private void reportTiming()
+             if (timingCount == 0)
+                 return;
+
+-            Logger.Log(FormattableString.Invariant($"[HitTiming] hits={timingCount} mean_error_ms={timingSum / timingCount:F3} late={timingLate}"), LoggingTarget.Performance);
++            Logger.Log(FormattableString.Invariant($"[HitTiming] hits={timingCount} mean_error_ms={timingSum / timingCount:F3} late={timingLate} global_offset_ms={globalAudioOffset.Value:F1} applied_offset_ms={GameplayClockContainer.AppliedAudioOffset:F2} calibration_ms={GameplayClockContainer.AppliedCalibration} hitsound_delay_ms={hitsoundDelay.Value:F0}"), LoggingTarget.Performance);
+             timingCount = timingLate = 0;
+             timingSum = 0;
+         }

@@ -26,7 +26,7 @@ void initialise() {
         SDL_InitSubSystem(SDL_INIT_AUDIO);
         const char *driver = SDL_GetCurrentAudioDriver();
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
-                                driver && std::string_view(driver) == "pipewire" ? "64" : "128", SDL_HINT_DEFAULT);
+                                driver && std::string_view(driver) == "pipewire" ? "32" : "128", SDL_HINT_DEFAULT);
         if (auto *s = std::getenv("OSU_SDL_AUDIO_EXTRA_MS")) {
             double ms = std::strtod(s, nullptr);
             if (std::isfinite(ms)) extraLatency = std::clamp(ms, 0., 100.) / 1000;
@@ -338,12 +338,17 @@ API int BASS_Mixer_StreamGetChannels(int id, int *out, int count) {
     if (out && count > 0) std::copy_n(list.begin(), std::min<int>(count, list.size()), out);
     return list.size();
 }
-API void LazerSchedule(int id, double age) {
+API void LazerScheduleDelayed(int id, double age, int delayMs) {
+    double request = now() - (std::isfinite(age) ? std::clamp(age, 0., .05) : 0.);
     std::lock_guard lock(gate);
-    if (auto *v = voice(id)) {
-        v->requested = now() - std::clamp(age, 0., .05);
+    if (auto *v = voice(id); v && v->sample) {
+        v->requested = request;
+        v->delayFrames = std::clamp(delayMs, 0, 40) * (hz / 1000);
         v->pending = true;
     }
+}
+API void LazerSchedule(int id, double age) {
+    LazerScheduleDelayed(id, age, 0);
 }
 API int LazerTrackState(int id, double restart) {
     std::lock_guard lock(gate);

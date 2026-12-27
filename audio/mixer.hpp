@@ -45,8 +45,10 @@ struct Voice {
     int mixer = 0, flags = 0, mixFlags = pause_bit, bytes = 2;
     bool sample = false, ended = false, reverse = false, pending = false;
     double pos = 0, restart = 0, freq = 1, tempo = 1, requested = 0, endTime = 0;
+    int delayFrames = 0;
     float volume = 1, pan = 0;
-    std::array<Anchor, 96> history{};
+    // Retain over 100 ms of history even with 32-frame PipeWire callbacks.
+    std::array<Anchor, 192> history{};
     unsigned head = 0, used = 0;
     std::unique_ptr<soundtouch::SoundTouch> stretch;
     double feed = 0;
@@ -238,7 +240,7 @@ inline void mix(float *out, int frames, double start) {
     for (auto &[id, bus] : buses)
         for (int key : bus.members) {
             auto &v = voices.at(key);
-            if (v.pending && v.active()) first = std::min(first, v.requested);
+            if (v.pending && !v.delayFrames && v.active()) first = std::min(first, v.requested);
         }
     double lead = clockLead.load(std::memory_order_relaxed);
     if (lead > 0) first = std::min(first, start - lead);
@@ -254,12 +256,24 @@ inline void mix(float *out, int frames, double start) {
                 if (!v.active()) continue;
                 int skip = 0;
                 if (v.pending) {
-                    skip = int(std::round(std::clamp((v.requested - first) * hz, 0., double(frames - 1)))) - offset;
-                    if (skip >= n) continue;
-                    skip = std::max(0, skip);
+                    if (v.delayFrames) {
+                        // Resolve the target against the song timeline once, including time
+                        // already spent dispatching the input and queueing the audio buffer.
+                        // Then count actual output frames across callbacks, even if they jitter.
+                        double elapsed = (start - lead - v.requested) * hz;
+                        v.delayFrames -= int(std::round(std::clamp(elapsed, 0., double(v.delayFrames))));
+                    } else {
+                        // Preserve the relative spacing of simultaneous immediate requests.
+                        v.delayFrames = int(std::round(std::clamp((v.requested - first) * hz, 0., double(frames - 1))));
+                    }
                     v.pending = false;
                     ++hits;
-                    if (skip || offset) ++spaced;
+                    if (v.delayFrames) ++spaced;
+                }
+                if (v.delayFrames) {
+                    skip = std::min(n, v.delayFrames);
+                    v.delayFrames -= skip;
+                    if (skip == n) continue;
                 }
                 v.render(temp + 2 * skip, n - skip, start + (offset + skip) / double(hz));
             }

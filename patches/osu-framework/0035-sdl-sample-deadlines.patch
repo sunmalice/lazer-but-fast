@@ -1,0 +1,64 @@
+From 18839866130645dcdc30ee26e0317fbdd6deb5b2 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:10:11 +0300
+Subject: [PATCH] Pass per-channel playback timing to the SDL mixer
+
+---
+ osu.Framework/Audio/Sample/SampleChannel.cs     | 6 ++++++
+ osu.Framework/Audio/Sample/SampleChannelBass.cs | 4 +++-
+ osu.Framework/Audio/SdlAudio.cs                 | 4 ++--
+ 3 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/osu.Framework/Audio/Sample/SampleChannel.cs b/osu.Framework/Audio/Sample/SampleChannel.cs
+index 410c490..8b1e406 100644
+--- a/osu.Framework/Audio/Sample/SampleChannel.cs
++++ b/osu.Framework/Audio/Sample/SampleChannel.cs
+@@ -20,6 +20,12 @@ protected SampleChannel(string name)
+             Name = name;
+         }
+
++        /// <summary>
++        /// Target time after the triggering input on the SDL song timeline, in real milliseconds.
++        /// Zero starts at the first writable frame. Other backends ignore this setting.
++        /// </summary>
++        public int PlaybackDelayMilliseconds { get; set; }
++
+         public virtual void Play()
+         {
+             ObjectDisposedException.ThrowIf(IsDisposed, this);
+diff --git a/osu.Framework/Audio/Sample/SampleChannelBass.cs b/osu.Framework/Audio/Sample/SampleChannelBass.cs
+index cf67a74..aa6d89b 100644
+--- a/osu.Framework/Audio/Sample/SampleChannelBass.cs
++++ b/osu.Framework/Audio/Sample/SampleChannelBass.cs
+@@ -130,13 +130,15 @@ public override void Play()
+             // Retain the request time across the hop from the update thread to the audio thread.
+             long timestamp = SdlAudio.Enabled ? (SdlAudio.InputTimestamp > 0 ? SdlAudio.InputTimestamp : Stopwatch.GetTimestamp()) : 0;
+
++            int delay = Looping ? 0 : PlaybackDelayMilliseconds;
++
+             // Bring this channel alive, allowing it to receive updates.
+             base.Play();
+
+             EnqueueAction(() =>
+             {
+                 if (timestamp > 0 && hasChannel)
+-                    SdlAudio.Schedule(channel, Stopwatch.GetElapsedTime(timestamp).TotalSeconds);
++                    SdlAudio.Schedule(channel, Stopwatch.GetElapsedTime(timestamp).TotalSeconds, delay);
+
+                 if (playInternal())
+                     playing = true;
+diff --git a/osu.Framework/Audio/SdlAudio.cs b/osu.Framework/Audio/SdlAudio.cs
+index 130e627..71d7f2f 100644
+--- a/osu.Framework/Audio/SdlAudio.cs
++++ b/osu.Framework/Audio/SdlAudio.cs
+@@ -33,8 +33,8 @@ public static class SdlAudio
+         [ThreadStatic]
+         public static long InputTimestamp;
+
+-        [DllImport(library, EntryPoint = "LazerSchedule")]
+-        internal static extern void Schedule(int channel, double secondsSinceCapture);
++        [DllImport(library, EntryPoint = "LazerScheduleDelayed")]
++        internal static extern void Schedule(int channel, double secondsSinceCapture, int delayMilliseconds);
+
+         [DllImport(library, EntryPoint = "LazerTrackState")]
+         internal static extern int TrackState(int channel, double restartMilliseconds);

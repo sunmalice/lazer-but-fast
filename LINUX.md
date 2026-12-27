@@ -10,7 +10,20 @@ Select **Settings → Graphics → Frame limiter → Uncapped**. The frame limit
 
 The custom package includes an experimental [SDL3 and FFmpeg backend](audio/README.md) with output latency estimation and hitsound scheduling. Look for `Audio output initialised SDL3/FFmpeg` in the runtime log and `[AudioTiming]` next to the frame summaries. The estimated latency is not a hardware loopback measurement.
 
-PipeWire requests 64-frame buffers and calibrates the song clock to the previous client. See [audio timing](audio/README.md#timing-and-limitations) for driver overrides and limitations.
+The mixer requests 32-frame PipeWire buffers and estimates the song position from the output queue. For crackling or dropped audio, try `SDL_AUDIO_DEVICE_SAMPLE_FRAMES=64`. **Settings → Audio → Hitsound delay** defaults to immediate output. An optional [offline calibration profile](#offline-beatmap-calibration) can correct individual maps. See [audio timing](audio/README.md#timing-and-limitations) for driver overrides and limitations.
+
+## Offline beatmap calibration
+
+To test a local map with a consistent rhythmic attack, run the following command using Python 3.11 or newer, NumPy and FFmpeg. Use your own chart and matching audio file. Supply the global offset at calibration time, the server offset before the client's sign flip and the median difference between rendered hitsounds and their judged times on a zero-offset test chart, all in milliseconds.
+
+```bash
+python3 tools/calibrate-audio.py chart.osu track.mp3 \
+    --global-ms "$global_ms" --online-ms "$server_ms" --response-ms "$response_ms" >> local.tsv
+```
+
+The tool checks two window sizes against the beat grid and hit objects across eight sections. It skips uncertain results and shifts outside ±8 ms. An attack peak is only an estimate of musical intent. Review the printed results. Package with `LAZER_AUDIO_PROFILE=/absolute/path/to/local.tsv` in the environment to include the measurements. Leave it unset for normal builds. Keep this file and personalised binaries private. A row contains chart and audio SHA-256 hashes, server offset and the suggested signed map offset, separated by tabs. No audio or scores are stored.
+
+A matching row applies at the per-map offset stage only when the user's manual map offset is zero. Changing the chart, audio file or online offset invalidates that row. **Settings → Audio → Use calibrated beatmap offsets** disables the entire profile when unchecked. The client never writes the measured offsets to the beatmap database. Global offset changes work normally. Unmeasured maps use ordinary lazer timing.
 
 ## Editor selections
 
