@@ -4,6 +4,10 @@ This is an unofficial patchset and proof-of-concept build for osu!lazer. It is n
 
 ## Linux performance and audio
 
+[Download the latest Linux x86_64 AppImage](https://github.com/sunmalice/lazer-but-fast/releases/latest/download/lazer-but-fast-x86_64.AppImage) · [Release notes and system requirements](https://github.com/sunmalice/lazer-but-fast/releases/latest)
+
+**Settings → Audio → Hitsound delay** defaults to 24 ms. Updating preserves your saved delay. Select 0 ms for immediate hitsounds.
+
 Select **Graphics → Frame limiter → Uncapped** to lift the 1,000 FPS limit. The previous **Basically unlimited** option keeps its ceiling. The [Linux audio engine](audio/README.md) uses SDL3, FFmpeg and SoundTouch. This fork also adds `OSU_SDLGPU_PRESENT_MODE` for Linux Vulkan. The custom AppImage prefers Immediate when VSync is off. You can compare Mailbox without installing MangoHud. See [Linux launch and build instructions](LINUX.md).
 
 [Original upstream downloads for Windows, Linux and macOS](https://github.com/shavitush/lazer-but-fast/releases/latest) use the upstream renderer settings.
@@ -172,6 +176,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0033](patches/osu/0033-original-song-buffering.patch) Add an independent song buffering option for gameplay on PipeWire.
 - [0034](patches/osu/0034-editor-selection-outlines.patch) Draw yellow outlines for the entire osu! editor selection, including sliders and spinners outside the current time window.
 - [0035](patches/osu/0035-full-strength-editor-selection.patch) Keep original yellow outline strength on dense maps and draw slider tail markers throughout the selection.
+- [0036](patches/osu/0036-default-hitsound-delay.patch) Default hitsound delay to 24 ms and keep existing saved values, including 0 ms.
 
 ## Licence and trademark
 

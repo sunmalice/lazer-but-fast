@@ -1,0 +1,72 @@
+From b6d1800f02bbf670b0c7ddb86cf07c6d1281f627 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:26:46 +0300
+Subject: [PATCH] Default hitsound delay to 24 ms and preserve saved values
+
+---
+ osu.Game.Tests/Audio/HitsoundDelayTest.cs  | 42 ++++++++++++++++++++++
+ osu.Game/Configuration/OsuConfigManager.cs |  2 +-
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+ create mode 100644 osu.Game.Tests/Audio/HitsoundDelayTest.cs
+
+diff --git a/osu.Game.Tests/Audio/HitsoundDelayTest.cs b/osu.Game.Tests/Audio/HitsoundDelayTest.cs
+new file mode 100644
+index 0000000..5bf7102
+--- /dev/null
++++ b/osu.Game.Tests/Audio/HitsoundDelayTest.cs
+@@ -0,0 +1,42 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.IO;
++using NUnit.Framework;
++using osu.Framework.Testing;
++using osu.Game.Configuration;
++
++namespace osu.Game.Tests.Audio
++{
++    [TestFixture]
++    public class HitsoundDelayTest
++    {
++        [Test]
++        public void TestFreshInstall()
++        {
++            using var storage = new TemporaryNativeStorage(Guid.NewGuid().ToString());
++            using var config = new OsuConfigManager(storage);
++
++            Assert.That(config.Get<double>(OsuSetting.HitsoundDelay), Is.EqualTo(24));
++            Assert.That(config.Get<double>(OsuSetting.AudioOffset), Is.Zero);
++            Assert.That(config.Get<bool>(OsuSetting.OriginalSongBuffering), Is.True);
++        }
++
++        [TestCase(0)]
++        [TestCase(13)]
++        [TestCase(40)]
++        public void TestSavedDelayOverridesDefault(int saved)
++        {
++            using var storage = new TemporaryNativeStorage(Guid.NewGuid().ToString());
++            File.WriteAllText(storage.GetFullPath("game.ini"), $"HitsoundDelay = {saved}\nAudioOffset = -7\n");
++            using var config = new OsuConfigManager(storage);
++            var delay = config.GetBindable<double>(OsuSetting.HitsoundDelay);
++
++            Assert.That(delay.Value, Is.EqualTo(saved));
++            delay.SetDefault();
++            Assert.That(delay.Value, Is.EqualTo(24));
++            Assert.That(config.Get<double>(OsuSetting.AudioOffset), Is.EqualTo(-7));
++        }
++    }
++}
+diff --git a/osu.Game/Configuration/OsuConfigManager.cs b/osu.Game/Configuration/OsuConfigManager.cs
+index da0b151..a7f7984 100644
+--- a/osu.Game/Configuration/OsuConfigManager.cs
++++ b/osu.Game/Configuration/OsuConfigManager.cs
+@@ -104,7 +104,7 @@ protected override void InitialiseDefaults()
+             SetDefault(OsuSetting.VolumeInactive, 0.25, 0, 1, 0.01);
+
+             SetDefault(OsuSetting.HitsoundVolume, 0.6, 0, 1, 0.01);
+-            SetDefault(OsuSetting.HitsoundDelay, 0.0, 0, 40, 1);
++            SetDefault(OsuSetting.HitsoundDelay, 24.0, 0, 40, 1);
+             SetDefault(OsuSetting.OriginalSongBuffering, true);
+
+             SetDefault(OsuSetting.MenuVoice, true);
