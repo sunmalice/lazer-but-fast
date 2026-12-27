@@ -16,7 +16,7 @@ The mixer requests 64-frame PipeWire buffers and estimates the song position fro
 
 ## Editor selections
 
-Ctrl+A selects objects across the entire difficulty. Above 64 objects, the osu! playfield shows a cached overview of selected positions and slider endpoints, with a bounding box for the full selection. Detailed outlines and snap handles follow the playhead. Overlapping markers share a location. The count, clipboard and bulk edits use the complete selection.
+Ctrl+A selects objects across the entire difficulty. In osu!, selections above 64 objects use a cached layer of yellow rings, slider outlines and spinner highlights across the map. Rings follow circle size and stacking. Slider outlines include both physical ends even on repeats. Dense selections use thinner, more transparent outlines to keep the playfield visible. Interactive handles follow the playhead. The count, clipboard and bulk edits use the complete selection.
 
 Ctrl+C copies an independent snapshot of authored object data in all four built-in rulesets. Each paste creates new objects. Unknown types use the previous JSON format. The operating system clipboard still receives the formatted timestamp. Pasting large groups can still pause the editor while it rebuilds the beatmap.
 
