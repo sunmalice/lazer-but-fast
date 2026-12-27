@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup Condition="$(MSBuildProjectName.StartsWith('osu.Game.Rulesets.'))">
+    <Reference Include="osu.Game.Resources" HintPath="$(MSBuildProjectDirectory)/../../base/usr/bin/osu.Game.Resources.dll" />
+  </ItemGroup>
+</Project>

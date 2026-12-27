@@ -72,6 +72,7 @@ struct Voice {
     }
     void seek(double value) {
         pos = std::clamp(value, 0., double(clip->frames()));
+        clip->request(int64_t(pos));
         ended = false;
         used = 0;
         resetStretch();
@@ -110,6 +111,12 @@ struct Voice {
             double remain = reverse ? pos : clip->frames() - pos;
             int count = int(std::min(double(n), std::ceil(std::max(0., remain) / (std::abs(step) * tempo))));
             if (count > 0) {
+                if (clip->pages) {
+                    int64_t first = std::clamp<int64_t>(int64_t(pos), 0, clip->frames() - 1);
+                    int64_t last = std::clamp<int64_t>(int64_t(pos + step * tempo * count) + 1, 0, clip->frames() - 1);
+                    if (!clip->available(first)) { clip->request(first); return; }
+                    if (!clip->available(last)) { clip->request(last); return; }
+                }
                 if (!sample) {
                     history[head++ % history.size()] = {start, pos, step * tempo, count};
                     used = std::min<unsigned>(used + 1, history.size());
@@ -124,6 +131,19 @@ struct Voice {
                             stretch->flush();
                             drained = true;
                         } else {
+                            // The time stretcher can read ahead of the song cursor.
+                            // Keep its input intact until both ends of this block exist.
+                            if (clip->pages) {
+                                auto a = std::clamp<int64_t>(int64_t(feed), 0, clip->frames() - 1);
+                                auto b = std::clamp<int64_t>(int64_t(feed + step * take), 0, clip->frames() - 1);
+                                auto lo = std::min(a, b), hi = std::min(clip->frames() - 1, std::max(a, b) + 1);
+                                for (int64_t i = lo / Clip::page_size; i <= hi / Clip::page_size; ++i) {
+                                    if (!clip->available(i * Clip::page_size)) {
+                                        clip->request(i * Clip::page_size);
+                                        return;
+                                    }
+                                }
+                            }
                             read(input, take, feed, step);
                             stretch->putSamples(input, take);
                         }

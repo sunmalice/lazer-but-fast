@@ -1,0 +1,258 @@
+From dc96674aace53c46ea0a303f94d53c3a4ec4cdbb Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:15:15 +0300
+Subject: [PATCH] Prepare input and judgement code before gameplay, submit hit
+ audio before visuals and report hit timing
+
+---
+ .../Objects/Drawables/DrawableHitCircle.cs    |  16 +++
+ .../Objects/Drawables/DrawableHitObject.cs    |  11 +-
+ osu.Game/Rulesets/UI/GameplayWarmup.cs        | 100 ++++++++++++++++++
+ osu.Game/Rulesets/UI/RulesetInputManager.cs   |   3 +
+ osu.Game/Screens/Play/Player.cs               |  27 +++++
+ 5 files changed, 151 insertions(+), 6 deletions(-)
+ create mode 100644 osu.Game/Rulesets/UI/GameplayWarmup.cs
+
+diff --git a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableHitCircle.cs b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableHitCircle.cs
+index b2e8070..5a30c31 100644
+--- a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableHitCircle.cs
++++ b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableHitCircle.cs
+@@ -19,7 +19,9 @@
+ using osu.Game.Rulesets.Osu.Skinning;
+ using osu.Game.Rulesets.Osu.Skinning.Default;
+ using osu.Game.Rulesets.Osu.UI;
++using osu.Game.Rulesets.Osu.UI.Cursor;
+ using osu.Game.Rulesets.Scoring;
++using osu.Game.Rulesets.UI;
+ using osu.Game.Skinning;
+ using osuTK;
+ using osuTK.Graphics;
+@@ -42,6 +44,20 @@ public partial class DrawableHitCircle : DrawableOsuHitObject, IHasApproachCircl
+         private Container scaleContainer = null!;
+         private ShakeContainer shakeContainer = null!;
+
++        static DrawableHitCircle()
++        {
++            if (osu.Framework.Audio.SdlAudio.Enabled && System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
++            {
++                GameplayWarmup.PrepareResult<(HitResult, Vector2?)>();
++                GameplayWarmup.PrepareMethods(typeof(CursorRippleVisualiser), "OnPressed");
++                GameplayWarmup.PrepareMethods(typeof(OsuCursorContainer), "OnPressed", "updateExpandedState");
++                GameplayWarmup.PrepareMethods(typeof(HitReceptor), "OnPressed", "OnReleased", "get_CanBeHit", "get_ClosestPressPosition", "get_Hit");
++                GameplayWarmup.PrepareMethods(typeof(DrawableHitCircle), "CheckForResult", "computeHitPosition", "ResultFor");
++                GameplayWarmup.PrepareMethods(typeof(DrawableOsuHitObject), "CalculateDrawableRelativePosition", "get_SamplePlaybackPosition", "get_parentScreenSpaceRectangle");
++                GameplayWarmup.PrepareMethods(typeof(StartTimeOrderedHitPolicy), "CheckHittable", "enumerateHitObjectsUpTo");
++            }
++        }
++
+         public DrawableHitCircle()
+             : this(null)
+         {
+diff --git a/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs b/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs
+index 06f16ed..5a18456 100644
+--- a/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs
++++ b/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs
+@@ -476,6 +476,11 @@ protected void UpdateState(ArmedState newState, bool force = false)
+             if (State.Value == newState && !force)
+                 return;
+
++            // The result is already final. Submit its sound before skin transforms
++            // and custom state callbacks can delay the next audio buffer.
++            if (!force && newState == ArmedState.Hit)
++                PlaySamples();
++
+             LifetimeEnd = double.MaxValue;
+
+             clearExistingStateTransforms();
+@@ -493,9 +498,6 @@ protected void UpdateState(ArmedState newState, bool force = false)
+                 if (newState != ArmedState.Idle)
+                     ApplyCustomUpdateState?.Invoke(this, newState);
+
+-                if (!force && newState == ArmedState.Hit)
+-                    PlaySamples();
+-
+                 return;
+             }
+
+@@ -519,9 +521,6 @@ protected void UpdateState(ArmedState newState, bool force = false)
+
+             // apply any custom state overrides
+             ApplyCustomUpdateState?.Invoke(this, newState);
+-
+-            if (!force && newState == ArmedState.Hit)
+-                PlaySamples();
+         }
+
+         private void clearExistingStateTransforms()
+diff --git a/osu.Game/Rulesets/UI/GameplayWarmup.cs b/osu.Game/Rulesets/UI/GameplayWarmup.cs
+new file mode 100644
+index 0000000..02057a6
+--- /dev/null
++++ b/osu.Game/Rulesets/UI/GameplayWarmup.cs
+@@ -0,0 +1,100 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Reflection;
++using System.Runtime.CompilerServices;
++using System.Threading;
++using osu.Framework.Input;
++using osu.Framework.Input.Bindings;
++using osu.Game.Rulesets.Objects;
++using osu.Game.Rulesets.Objects.Drawables;
++using osu.Game.Screens.Play;
++using osu.Game.Rulesets.Scoring;
++using osu.Game.Screens.Play.HUD;
++
++namespace osu.Game.Rulesets.UI
++{
++    // Compile the actual closed generic input path during background ruleset load.
++    // Preparing code never dispatches input, changes a score or plays a sample.
++    public static class GameplayWarmup
++    {
++        private static class Prepared<T> where T : struct
++        {
++            public static int Started;
++        }
++
++        public static void Prepare<T>() where T : struct
++        {
++            if (!RuntimeFeature.IsDynamicCodeSupported || Interlocked.Exchange(ref Prepared<T>.Started, 1) != 0)
++                return;
++
++            PrepareMethods(typeof(HUDOverlay), "OnPressed");
++            PrepareMethods(typeof(HotkeyRetryOverlay), "OnPressed");
++            PrepareMethods(typeof(HotkeyExitOverlay), "OnPressed");
++            PrepareMethods(typeof(Screens.Play.PlayerSettings.BeatmapOffsetControl), "OnPressed");
++            PrepareMethods(typeof(InputTrigger), "Activate", "set_IsActive");
++            PrepareMethods(typeof(KeyCounter), "Activate");
++            PrepareMethods(typeof(ArgonKeyCounter), "Activate");
++            PrepareMethods(typeof(Screens.Play.HUD.ClicksPerSecond.ClicksPerSecondController), "AddInputTimestamp");
++            PrepareMethods(typeof(HitObjectContainer), "get_AliveObjects");
++            PrepareMethods(typeof(HitObjectLifetimeEntry), "get_AllJudged");
++            PrepareMethods(typeof(HitObject), "get_MaximumJudgementOffset");
++            PrepareMethods(typeof(KeyBindingContainer<T>), "get_KeyBindingInputQueue", "getScrollAmount", "handleNewPressed", "PropagatePressed", "triggerKeyBindingEvent", "getInputQueue", "handleReleased");
++            PrepareMethods(typeof(RulesetInputManager<T>), "ApplyParentInput", "ResolvePendingTimestamps", "dispatchInputsUpTo", "isDiscreteInput");
++            PrepareMethods(typeof(PassThroughInputManager), "ApplyParentInput", "ApplyInput");
++            PrepareMethods(typeof(ReplayRecorder<T>), "OnPressed", "OnReleased");
++            PrepareMethods(typeof(KeyCounterActionTrigger<T>), "OnPressed", "OnReleased");
++            PrepareMethods(typeof(HitWindows), "ResultFor");
++            PrepareMethods(typeof(HitResultExtensions), "ValidateHitResultPair", "IsBasic", "IsValidHitResult");
++            PrepareMethods(typeof(DrawableHitObject), "get_hitSamplePlayer", "get_AllJudged", "PlaySamples", "GetSamples", "CalculateSamplePlaybackBalance", "UpdateState");
++            PrepareMethods(typeof(PlayfieldHitSamplePlayer), "Play", "get_gameplayState", "getOrResolveSample");
++        }
++
++        public static void PrepareResult<T>()
++        {
++            foreach (var method in typeof(DrawableHitObject).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic))
++            {
++                if (method.Name == "ApplyResult" && method.IsGenericMethodDefinition && method.GetGenericArguments().Length == 1)
++                    prepare(method.MakeGenericMethod(typeof(T)));
++            }
++        }
++
++        private static void prepare(MethodInfo method)
++        {
++            try
++            {
++                RuntimeHelpers.PrepareMethod(method.MethodHandle);
++            }
++            catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
++            {
++                // A runtime without eager compilation can still compile on first use.
++            }
++        }
++
++        public static void PrepareMethods(Type type, params string[] names)
++        {
++            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static;
++            foreach (var method in type.GetMethods(flags))
++            {
++                if (method.IsAbstract || method.ContainsGenericParameters)
++                    continue;
++
++                foreach (string name in names)
++                {
++                    if (method.Name != name && !method.Name.EndsWith("." + name, StringComparison.Ordinal))
++                        continue;
++
++                    prepare(method);
++
++                    // Preparing an iterator factory alone leaves all its work for the first hit.
++                    var iterator = method.GetCustomAttribute<IteratorStateMachineAttribute>()?.StateMachineType;
++                    if (iterator != null && !iterator.ContainsGenericParameters)
++                        PrepareMethods(iterator, "MoveNext", "GetEnumerator", "Dispose");
++
++                    break;
++                }
++            }
++        }
++    }
++}
+diff --git a/osu.Game/Rulesets/UI/RulesetInputManager.cs b/osu.Game/Rulesets/UI/RulesetInputManager.cs
+index 763488f..20b397e 100644
+--- a/osu.Game/Rulesets/UI/RulesetInputManager.cs
++++ b/osu.Game/Rulesets/UI/RulesetInputManager.cs
+@@ -108,6 +108,9 @@ protected RulesetInputManager(RulesetInfo ruleset, int variant, SimultaneousBind
+         [BackgroundDependencyLoader(true)]
+         private void load(OsuConfigManager config)
+         {
++            if (SdlAudio.Enabled)
++                GameplayWarmup.Prepare<T>();
++
+             mouseDisabled = config.GetBindable<bool>(OsuSetting.MouseDisableButtons);
+             tapsDisabled = config.GetBindable<bool>(OsuSetting.TouchDisableGameplayTaps);
+         }
+diff --git a/osu.Game/Screens/Play/Player.cs b/osu.Game/Screens/Play/Player.cs
+index 7cb8688..01f92c0 100644
+--- a/osu.Game/Screens/Play/Player.cs
++++ b/osu.Game/Screens/Play/Player.cs
+@@ -410,6 +410,17 @@ private void load(OsuConfigManager config, OsuGameBase game, CancellationToken c
+                 HealthProcessor.ApplyResult(r);
+                 ScoreProcessor.ApplyResult(r);
+                 GameplayState.ApplyResult(r);
++
++                if (osu.Framework.Audio.SdlAudio.Enabled && !DrawableRuleset.HasReplayLoaded.Value && HitEventExtensions.AffectsUnstableRate(r.HitObject, r.Type))
++                {
++                    double offset = r.TimeOffset;
++                    timingSum += offset;
++                    timingLate += offset > 0 ? 1 : 0;
++                    timingCount++;
++
++                    if (timingCount == 32)
++                        reportTiming();
++                }
+             };
+
+             DrawableRuleset.RevertResult += r =>
+@@ -1188,6 +1199,20 @@ protected virtual void StartGameplay()
+                 SkipIntroOverlay.SkipWhenReady();
+         }
+
++        private int timingCount;
++        private int timingLate;
++        private double timingSum;
++
++        private void reportTiming()
++        {
++            if (timingCount == 0)
++                return;
++
++            Logger.Log(FormattableString.Invariant($"[HitTiming] hits={timingCount} mean_error_ms={timingSum / timingCount:F3} late={timingLate}"), LoggingTarget.Performance);
++            timingCount = timingLate = 0;
++            timingSum = 0;
++        }
++
+         public override void OnSuspending(ScreenTransitionEvent e)
+         {
+             Debug.Assert(!ValidForResume);
+@@ -1204,6 +1229,8 @@ public override void OnSuspending(ScreenTransitionEvent e)
+
+         public override bool OnExiting(ScreenExitEvent e)
+         {
++            reportTiming();
++
+             screenSuspension?.RemoveAndDisposeImmediately();
+
+             // Eagerly clean these up as disposal of child components is asynchronous and may leave sounds playing beyond user expectations.

@@ -1,0 +1,27 @@
+From f02fd5e4b1e125f8ae134187de10706913b7394a Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:25:20 +0300
+Subject: [PATCH] Read seekable SDL audio files without a second full-file
+ buffer
+
+---
+ osu.Framework/Audio/Track/TrackBass.cs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/osu.Framework/Audio/Track/TrackBass.cs b/osu.Framework/Audio/Track/TrackBass.cs
+index 80b40e8..8821dfb 100644
+--- a/osu.Framework/Audio/Track/TrackBass.cs
++++ b/osu.Framework/Audio/Track/TrackBass.cs
+@@ -148,9 +148,11 @@ private int prepareStream(Stream data, bool quick)
+             {
+                 case MemoryStream:
+                 case UnmanagedMemoryStream:
+                 case AsyncBufferStream:
+-                    // Buffering memory stream is definitely unworthy.
++                case FileStream when SdlAudio.Enabled && data.CanSeek:
++                    // SDL indexes the whole file before this call returns. A second
++                    // read-ahead worker and full-file buffer just duplicate that work.
+                     dataStream = data;
+                     break;
+
+                 default:

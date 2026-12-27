@@ -36,6 +36,13 @@ for suffix in dll pdb xml; do
 done
 
 bin="$root/usr/bin"
+ruleset_dir=$(realpath "$game/../../../..")
+for rule in Osu Catch Taiko Mania; do
+    project="osu.Game.Rulesets.$rule"
+    for suffix in dll pdb xml; do
+        install -m 644 "$ruleset_dir/$project/bin/Release/net10.0/$project.$suffix" "$bin/"
+    done
+done
 # The managed interop assemblies supply declarations for the pinned game and rulesets.
 # Remove all three native engines and use only SDL for output and FFmpeg for decoding.
 rm -- "$bin/libbass.so" "$bin/libbass_fx.so" "$bin/libbassmix.so"
@@ -64,5 +71,9 @@ chmod 755 "$tmp/build.AppImage"
 cmp "$release/osu.Framework.dll" <(unsquashfs -cat -o "$offset" "$tmp/build.AppImage" usr/bin/osu.Framework.dll)
 cmp "$game/osu.Game.dll" <(unsquashfs -cat -o "$offset" "$tmp/build.AppImage" usr/bin/osu.Game.dll)
 cmp "$audio/liblazeraudio.so" <(unsquashfs -cat -o "$offset" "$tmp/build.AppImage" usr/bin/liblazeraudio.so)
+for rule in Osu Catch Taiko Mania; do
+    project="osu.Game.Rulesets.$rule"
+    cmp "$bin/$project.dll" <(unsquashfs -cat -o "$offset" "$tmp/build.AppImage" "usr/bin/$project.dll")
+done
 mv -- "$tmp/build.AppImage" "$output"
 sha256sum -- "$output"

@@ -18,7 +18,34 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         std::ifstream file(argv[i], std::ios::binary);
         std::vector<uint8_t> data(std::istreambuf_iterator<char>(file), {});
-        int id = decode({data.data(), int64_t(data.size())}, false, 256);
+        Input input{data.data(), int64_t(data.size())};
+        if (std::string_view(argv[i]).starts_with("indexed.")) {
+            auto reference = Decoder().decode(input);
+            input.pos = 0;
+            auto indexed = Decoder().decode(input, true);
+            assert(reference && indexed && indexed->pages && indexed->worker.joinable());
+            indexed->request(indexed->frames() * 7 / 10);
+            indexed->worker.join();
+            assert(reference->frames() == indexed->frames() && reference->channels == indexed->channels);
+            for (int64_t j = 0; j < indexed->frames(); ++j) {
+                assert(indexed->available(j));
+                for (int c = 0; c < indexed->channels; ++c)
+                    assert(std::abs(indexed->at(j, c) - reference->at(j, c)) < 0.00001f);
+            }
+            // Drop a partially-loaded track just as menu navigation would.
+            input.pos = 0;
+            auto cancelled = Decoder().decode(input, true);
+            assert(cancelled && cancelled->pages);
+            cancelled->request(cancelled->frames() - 1);
+            continue;
+        }
+        int id = decode(input, false, 256);
+        if (std::string_view(argv[i]) == "test.wav") {
+            auto fast = pcmSample(input);
+            assert(fast && fast->pcm == voice(id)->clip->pcm);
+            --input.length;
+            assert(!pcmSample(input));
+        }
         assert(id && voice(id)->clip->rate == hz);
         assert(std::abs(voice(id)->clip->frames() - hz) < 1200);
         float fft[512]{};
@@ -101,5 +128,5 @@ int main(int argc, char **argv) {
     BASS_ChannelRemoveFX(bus, fx);
     BASS_StreamFree(id);
     BASS_StreamFree(bus);
-    std::cout << "Passed decoding, FFT, invalid data, fractional scheduling, output clock, seek, tempo, reverse, loop and filter tests\n";
+    std::cout << "Passed decoding, PCM samples, indexed playback, FFT, invalid data, fractional scheduling, output clock, seek, tempo, reverse, loop and filter tests\n";
 }

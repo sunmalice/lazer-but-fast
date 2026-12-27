@@ -1,0 +1,674 @@
+From 067f215a1c92f28bdc967ee3909f153c7454a2c8 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:26:18 +0300
+Subject: [PATCH] Snapshot all selected objects and cache a full-map selection
+ overview
+
+---
+ .../Edit/CatchHitObjectComposer.cs            | 31 +++++++
+ .../Edit/CatchSelectionHandler.cs             |  8 +-
+ .../Edit/ManiaHitObjectComposer.cs            | 14 +++
+ .../Edit/OsuHitObjectComposer.cs              | 32 +++++++
+ .../Edit/OsuSelectionHandler.cs               | 69 +++++++++++++--
+ .../Edit/OsuSelectionScaleHandler.cs          |  5 +-
+ .../Edit/SelectionOverview.cs                 | 85 +++++++++++++++++++
+ .../Edit/TaikoHitObjectComposer.cs            |  9 ++
+ .../Edit/TaikoSelectionHandler.cs             |  4 +-
+ .../Editing/TestSceneEditorClipboard.cs       | 25 ++++++
+ osu.Game/Rulesets/Edit/HitObjectComposer.cs   | 28 ++++++
+ .../Compose/Components/SelectionHandler.cs    | 23 +++--
+ .../Screens/Edit/Compose/ComposeScreen.cs     | 16 +++-
+ osu.Game/Screens/Edit/Editor.cs               |  4 +-
+ osu.Game/Screens/Edit/EditorClipboard.cs      |  2 +
+ osu.Game/Screens/Edit/EditorState.cs          |  2 +
+ 16 files changed, 331 insertions(+), 26 deletions(-)
+ create mode 100644 osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs
+
+diff --git a/osu.Game.Rulesets.Catch/Edit/CatchHitObjectComposer.cs b/osu.Game.Rulesets.Catch/Edit/CatchHitObjectComposer.cs
+index 0b9b88a..c39c325 100644
+--- a/osu.Game.Rulesets.Catch/Edit/CatchHitObjectComposer.cs
++++ b/osu.Game.Rulesets.Catch/Edit/CatchHitObjectComposer.cs
+@@ -28,6 +28,37 @@ namespace osu.Game.Rulesets.Catch.Edit
+     [Cached]
+     public partial class CatchHitObjectComposer : ScrollingHitObjectComposer<CatchHitObject, CatchAction>
+     {
++        protected override HitObject? CloneForClipboard(HitObject item)
++        {
++            if (item is not CatchHitObject source)
++                return null;
++
++            CatchHitObject? copy = source switch
++            {
++                Fruit => new Fruit(),
++                JuiceStream stream => new JuiceStream
++                {
++                    Path = stream.Path,
++                    RepeatCount = stream.RepeatCount,
++                    NodeSamples = CloneSamples(stream.NodeSamples),
++                    SliderVelocityMultiplier = stream.SliderVelocityMultiplier,
++                    TickDistanceMultiplier = stream.TickDistanceMultiplier
++                },
++                BananaShower shower => new BananaShower { Duration = shower.Duration },
++                _ => null
++            };
++
++            if (copy != null)
++            {
++                copy.OriginalX = source.OriginalX;
++                copy.LegacyConvertedY = source.LegacyConvertedY;
++                copy.NewCombo = source.NewCombo;
++                copy.ComboOffset = source.ComboOffset;
++            }
++
++            return copy;
++        }
++
+         public const float DISTANCE_SNAP_RADIUS = 50;
+
+         public override Bindable<TernaryState>? SelectionNewComboState { get; } = new Bindable<TernaryState>();
+diff --git a/osu.Game.Rulesets.Catch/Edit/CatchSelectionHandler.cs b/osu.Game.Rulesets.Catch/Edit/CatchSelectionHandler.cs
+index a7cd84a..6987b5c 100644
+--- a/osu.Game.Rulesets.Catch/Edit/CatchSelectionHandler.cs
++++ b/osu.Game.Rulesets.Catch/Edit/CatchSelectionHandler.cs
+@@ -99,17 +99,15 @@ protected override void OnKeyUp(KeyUpEvent e)
+         /// </summary>
+         private bool nudgeSelection(float deltaX)
+         {
++            if (SelectedItems.Count == 0)
++                return false;
++
+             if (!nudgeMovementActive)
+             {
+                 nudgeMovementActive = true;
+                 EditorBeatmap.BeginChange();
+             }
+
+-            var firstBlueprint = SelectedBlueprints.FirstOrDefault();
+-
+-            if (firstBlueprint == null)
+-                return false;
+-
+             moveSelection(deltaX);
+             return true;
+         }
+diff --git a/osu.Game.Rulesets.Mania/Edit/ManiaHitObjectComposer.cs b/osu.Game.Rulesets.Mania/Edit/ManiaHitObjectComposer.cs
+index 08fcc8a..25ba52c 100644
+--- a/osu.Game.Rulesets.Mania/Edit/ManiaHitObjectComposer.cs
++++ b/osu.Game.Rulesets.Mania/Edit/ManiaHitObjectComposer.cs
+@@ -16,6 +16,7 @@
+ using osu.Game.Rulesets.Mania.Objects;
+ using osu.Game.Rulesets.Mania.UI;
+ using osu.Game.Rulesets.Mods;
++using osu.Game.Rulesets.Objects;
+ using osu.Game.Rulesets.UI;
+ using osu.Game.Rulesets.UI.Scrolling;
+ using osu.Game.Screens.Edit;
+@@ -27,6 +28,19 @@ namespace osu.Game.Rulesets.Mania.Edit
+     [Cached]
+     public partial class ManiaHitObjectComposer : ScrollingHitObjectComposer<ManiaHitObject, ManiaAction>
+     {
++        protected override HitObject? CloneForClipboard(HitObject item) => item switch
++        {
++            Note note => new Note { Column = note.Column },
++            HoldNote hold when hold.NodeSamples != null => new HoldNote
++            {
++                Column = hold.Column,
++                Duration = hold.Duration,
++                NodeSamples = CloneSamples(hold.NodeSamples),
++                PlaySlidingSamples = hold.PlaySlidingSamples
++            },
++            _ => null
++        };
++
+         public override Bindable<TernaryState>? SelectionNewComboState => null;
+
+         private DrawableManiaEditorRuleset drawableRuleset = null!;
+diff --git a/osu.Game.Rulesets.Osu/Edit/OsuHitObjectComposer.cs b/osu.Game.Rulesets.Osu/Edit/OsuHitObjectComposer.cs
+index d4f8a60..1b82a2b 100644
+--- a/osu.Game.Rulesets.Osu/Edit/OsuHitObjectComposer.cs
++++ b/osu.Game.Rulesets.Osu/Edit/OsuHitObjectComposer.cs
+@@ -39,6 +39,38 @@ namespace osu.Game.Rulesets.Osu.Edit
+     [Cached]
+     public partial class OsuHitObjectComposer : HitObjectComposer<OsuHitObject, OsuAction>
+     {
++        protected override HitObject CloneForClipboard(HitObject item)
++        {
++            if (item is not OsuHitObject source)
++                return null;
++
++            OsuHitObject copy = source switch
++            {
++                HitCircle => new HitCircle(),
++                Slider slider => new Slider
++                {
++                    Path = slider.Path,
++                    RepeatCount = slider.RepeatCount,
++                    NodeSamples = CloneSamples(slider.NodeSamples),
++                    SliderVelocityMultiplier = slider.SliderVelocityMultiplier,
++                    TickDistanceMultiplier = slider.TickDistanceMultiplier,
++                    GenerateTicks = slider.GenerateTicks,
++                    ClassicSliderBehaviour = slider.ClassicSliderBehaviour
++                },
++                Spinner spinner => new Spinner { Duration = spinner.Duration },
++                _ => null
++            };
++
++            if (copy != null)
++            {
++                copy.Position = source.Position;
++                copy.NewCombo = source.NewCombo;
++                copy.ComboOffset = source.ComboOffset;
++            }
++
++            return copy;
++        }
++
+         public OsuHitObjectComposer(Ruleset ruleset)
+             : base(ruleset)
+         {
+diff --git a/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs b/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs
+index c591b79..7516cdb 100644
+--- a/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs
++++ b/osu.Game.Rulesets.Osu/Edit/OsuSelectionHandler.cs
+@@ -5,6 +5,7 @@
+ using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics;
++using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Primitives;
+ using osu.Framework.Graphics.UserInterface;
+ using osu.Framework.Input.Events;
+@@ -29,11 +30,68 @@ public partial class OsuSelectionHandler : EditorSelectionHandler
+         [Resolved]
+         private OsuGridToolboxGroup gridToolbox { get; set; } = null!;
+
++        private readonly SelectionOverview overview = new SelectionOverview { RelativeSizeAxes = Axes.Both };
++        private readonly BufferedContainer overviewBuffer = new BufferedContainer(cachedFrameBuffer: true)
++        {
++            RelativeSizeAxes = Axes.Both,
++            Depth = 1,
++            Alpha = 0
++        };
++
++        protected override void LoadComplete()
++        {
++            base.LoadComplete();
++            overviewBuffer.Child = overview;
++            AddInternal(overviewBuffer);
++            EditorBeatmap.BeatmapReprocessed += queueOverview;
++        }
++
++        protected override void Dispose(bool isDisposing)
++        {
++            if (IsLoaded)
++                EditorBeatmap.BeatmapReprocessed -= queueOverview;
++
++            base.Dispose(isDisposing);
++        }
++
++        private void queueOverview()
++        {
++            if (IsLargeSelection)
++                Scheduler.AddOnce(updateOverview);
++        }
++
++        private void updateOverview()
++        {
++            if (!IsLargeSelection)
++            {
++                ModelSelectionBounds = null;
++                overviewBuffer.Alpha = 0;
++                overview.ClearPoints();
++                return;
++            }
++
++            var all = SelectedItems.Cast<OsuHitObject>().ToArray();
++            ModelSelectionBounds = GeometryUtils.GetSurroundingQuad(all, true).AABBFloat.Inflate((float)all[0].Radius);
++            overview.SetPoints(all);
++            overviewBuffer.Alpha = 1;
++            overviewBuffer.ForceRedraw();
++        }
++
++        protected override void Update()
++        {
++            if (IsLargeSelection && (RotationHandler.OperationInProgress.Value || ScaleHandler.OperationInProgress.Value))
++                updateOverview();
++
++            base.Update();
++        }
++
+         protected override void OnSelectionChanged()
+         {
+             base.OnSelectionChanged();
+
+-            Quad quad = selectedMovableObjects.Length > 0 ? GeometryUtils.GetSurroundingQuad(selectedMovableObjects) : new Quad();
++            updateOverview();
++            var movable = selectedMovableObjects;
++            Quad quad = movable.Length > 0 ? GeometryUtils.GetSurroundingQuad(movable) : new Quad();
+
+             SelectionBox.CanFlipX = quad.Width > 0;
+             SelectionBox.CanFlipY = quad.Height > 0;
+@@ -124,6 +182,7 @@ private void moveObjects(OsuHitObject[] hitObjects, Vector2 localDelta)
+             // this intentionally bypasses the editor `UpdateState()` / beatmap processor flow for performance reasons,
+             // as the entire flow is too expensive to run on every movement.
+             Scheduler.AddOnce(OsuBeatmapProcessor.ApplyStacking, EditorBeatmap);
++            queueOverview();
+         }
+
+         /// <summary>
+@@ -132,17 +191,15 @@ private void moveObjects(OsuHitObject[] hitObjects, Vector2 localDelta)
+         /// <param name="delta"></param>
+         private bool nudgeSelection(Vector2 delta)
+         {
++            if (SelectedItems.Count == 0)
++                return false;
++
+             if (!nudgeMovementActive)
+             {
+                 nudgeMovementActive = true;
+                 EditorBeatmap.BeginChange();
+             }
+
+-            var firstBlueprint = SelectedBlueprints.FirstOrDefault();
+-
+-            if (firstBlueprint == null)
+-                return false;
+-
+             moveObjects(selectedMovableObjects, delta);
+             return true;
+         }
+diff --git a/osu.Game.Rulesets.Osu/Edit/OsuSelectionScaleHandler.cs b/osu.Game.Rulesets.Osu/Edit/OsuSelectionScaleHandler.cs
+index 3a7fd1a..b9c879d 100644
+--- a/osu.Game.Rulesets.Osu/Edit/OsuSelectionScaleHandler.cs
++++ b/osu.Game.Rulesets.Osu/Edit/OsuSelectionScaleHandler.cs
+@@ -63,8 +63,9 @@ protected override void LoadComplete()
+
+         private void hitObjectUpdated(HitObject hitObject)
+         {
+-            if (selectedMovableObjects.Contains(hitObject))
+-                updateState();
++            // A paste or transform can update every object in one batch.
++            if (selectedItems.Count > 0)
++                Scheduler.AddOnce(updateState);
+         }
+
+         private void updateState()
+diff --git a/osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs b/osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs
+new file mode 100644
+index 0000000..f2f3bc3
+--- /dev/null
++++ b/osu.Game.Rulesets.Osu/Edit/SelectionOverview.cs
+@@ -0,0 +1,85 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using osu.Framework.Allocation;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Primitives;
++using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Shaders;
++using osu.Framework.Utils;
++using osu.Game.Rulesets.Osu.Objects;
++using osuTK;
++
++namespace osu.Game.Rulesets.Osu.Edit
++{
++    // One draw node shows the whole selection, even when the editor has recycled
++    // all blueprints around the current time. No gameplay drawables are pinned.
++    internal partial class SelectionOverview : Drawable
++    {
++        private IShader shader = null!;
++        private Vector2[] points = Array.Empty<Vector2>();
++
++        [BackgroundDependencyLoader]
++        private void load(ShaderManager shaders)
++        {
++            shader = shaders.Load(VertexShaderDescriptor.TEXTURE_2, FragmentShaderDescriptor.TEXTURE);
++            Colour = Colour4.FromHex("72E6FF");
++            Alpha = 0.75f;
++        }
++
++        public void SetPoints(OsuHitObject[] items)
++        {
++            var positions = new HashSet<Vector2>();
++            foreach (var item in items)
++            {
++                positions.Add(item.StackedPosition);
++                if (item is Slider slider)
++                    positions.Add(slider.StackedEndPosition);
++            }
++
++            // Publish an immutable snapshot for the draw thread.
++            points = new Vector2[positions.Count];
++            positions.CopyTo(points);
++            Invalidate(Invalidation.DrawNode);
++        }
++
++        public void ClearPoints() => points = Array.Empty<Vector2>();
++
++        protected override DrawNode CreateDrawNode() => new OverviewDrawNode(this);
++
++        private class OverviewDrawNode : DrawNode
++        {
++            private new SelectionOverview Source => (SelectionOverview)base.Source;
++            private IShader shader = null!;
++            private Vector2[] points = Array.Empty<Vector2>();
++
++            public OverviewDrawNode(SelectionOverview source)
++                : base(source)
++            {
++            }
++
++            public override void ApplyState()
++            {
++                base.ApplyState();
++                shader = Source.shader;
++                points = Source.points;
++            }
++
++            protected override void Draw(IRenderer renderer)
++            {
++                base.Draw(renderer);
++                shader.Bind();
++
++                foreach (var point in points)
++                {
++                    var p = Vector2Extensions.Transform(point, DrawInfo.Matrix);
++                    renderer.DrawQuad(renderer.WhitePixel, new Quad(p.X - 2, p.Y - 2, 4, 4), DrawColourInfo.Colour);
++                }
++
++                shader.Unbind();
++            }
++        }
++    }
++}
+diff --git a/osu.Game.Rulesets.Taiko/Edit/TaikoHitObjectComposer.cs b/osu.Game.Rulesets.Taiko/Edit/TaikoHitObjectComposer.cs
+index 8f14a83..97521eb 100644
+--- a/osu.Game.Rulesets.Taiko/Edit/TaikoHitObjectComposer.cs
++++ b/osu.Game.Rulesets.Taiko/Edit/TaikoHitObjectComposer.cs
+@@ -11,6 +11,7 @@
+ using osu.Game.Rulesets.Edit;
+ using osu.Game.Rulesets.Edit.Tools;
+ using osu.Game.Rulesets.Mods;
++using osu.Game.Rulesets.Objects;
+ using osu.Game.Rulesets.Taiko.Objects;
+ using osu.Game.Rulesets.Taiko.UI;
+ using osu.Game.Rulesets.UI;
+@@ -23,6 +24,14 @@ namespace osu.Game.Rulesets.Taiko.Edit
+     [Cached]
+     public partial class TaikoHitObjectComposer : ScrollingHitObjectComposer<TaikoHitObject, TaikoAction>
+     {
++        protected override HitObject? CloneForClipboard(HitObject item) => item switch
++        {
++            Hit hit => new Hit { Type = hit.Type, IsStrong = hit.IsStrong },
++            DrumRoll roll => new DrumRoll { Duration = roll.Duration, IsStrong = roll.IsStrong, TickRate = roll.TickRate },
++            Swell swell => new Swell { Duration = swell.Duration, RequiredHits = swell.RequiredHits },
++            _ => null
++        };
++
+         public override Bindable<TernaryState>? SelectionNewComboState => null;
+
+         public IBindable<TernaryState> SelectionRimState => selectionRimState;
+diff --git a/osu.Game.Rulesets.Taiko/Edit/TaikoSelectionHandler.cs b/osu.Game.Rulesets.Taiko/Edit/TaikoSelectionHandler.cs
+index e2fa53a..d0ee8f4 100644
+--- a/osu.Game.Rulesets.Taiko/Edit/TaikoSelectionHandler.cs
++++ b/osu.Game.Rulesets.Taiko/Edit/TaikoSelectionHandler.cs
+@@ -21,7 +21,7 @@ public partial class TaikoSelectionHandler : EditorSelectionHandler
+
+         protected override IEnumerable<MenuItem> GetContextMenuItemsForSelection(IEnumerable<SelectionBlueprint<HitObject>> selection)
+         {
+-            if (selection.All(s => s.Item is Hit))
++            if (SelectedItems.All(s => s is Hit))
+             {
+                 yield return new TernaryStateToggleMenuItem("Rim")
+                 {
+@@ -30,7 +30,7 @@ protected override IEnumerable<MenuItem> GetContextMenuItemsForSelection(IEnumer
+                 };
+             }
+
+-            if (selection.All(s => s.Item is TaikoHitObject))
++            if (SelectedItems.All(s => s is TaikoHitObject))
+             {
+                 yield return new TernaryStateToggleMenuItem("Strong")
+                 {
+diff --git a/osu.Game.Tests/Visual/Editing/TestSceneEditorClipboard.cs b/osu.Game.Tests/Visual/Editing/TestSceneEditorClipboard.cs
+index ce9dbd5..e1de3c4 100644
+--- a/osu.Game.Tests/Visual/Editing/TestSceneEditorClipboard.cs
++++ b/osu.Game.Tests/Visual/Editing/TestSceneEditorClipboard.cs
+@@ -152,6 +152,31 @@ public void TestCopyPaste(bool deselectAfterCopy)
+             AddUntilStep("composer selection box is visible", () => Editor.ChildrenOfType<HitObjectComposer>().First().ChildrenOfType<EditorSelectionHandler>().First().Alpha > 0);
+         }
+
++        [Test]
++        public void TestWholeSelectionClipboardIsIndependent()
++        {
++            var objects = Enumerable.Range(0, 256)
++                                    .Select(i => new HitCircle { StartTime = 500 + i * 250, Position = new Vector2(100, 150) })
++                                    .ToArray();
++
++            AddStep("add objects across timeline", () => EditorBeatmap.AddRange(objects));
++            AddStep("select entire map", () => EditorBeatmap.SelectedHitObjects.AddRange(objects));
++            AddStep("copy selection", () => Editor.Copy());
++            AddStep("move original", () => objects[^1].Position = new Vector2(200));
++            AddStep("clear originals", () => EditorBeatmap.RemoveRange(objects));
++            AddStep("paste", () => Editor.Paste());
++            AddAssert("whole map pasted", () => EditorBeatmap.SelectedHitObjects.Count == objects.Length);
++            AddAssert("copy retained original position", () => ((HitCircle)EditorBeatmap.SelectedHitObjects.Last()).Position.X == 100);
++            AddStep("move pasted object", () => ((HitCircle)EditorBeatmap.SelectedHitObjects.Last()).Position = new Vector2(300));
++            AddStep("seek and paste again", () =>
++            {
++                EditorClock.Seek(2000);
++                Editor.Paste();
++            });
++            AddAssert("each paste is independent", () => ((HitCircle)EditorBeatmap.SelectedHitObjects.Last()).Position.X == 100);
++            AddAssert("both groups present", () => EditorBeatmap.HitObjects.Count == objects.Length * 2);
++        }
++
+         [Test]
+         public void TestClone()
+         {
+diff --git a/osu.Game/Rulesets/Edit/HitObjectComposer.cs b/osu.Game/Rulesets/Edit/HitObjectComposer.cs
+index d57e979..1e99541 100644
+--- a/osu.Game/Rulesets/Edit/HitObjectComposer.cs
++++ b/osu.Game/Rulesets/Edit/HitObjectComposer.cs
+@@ -16,6 +16,7 @@
+ using osu.Framework.Input.Bindings;
+ using osu.Framework.Input.Events;
+ using osu.Framework.Logging;
++using osu.Game.Audio;
+ using osu.Game.Beatmaps;
+ using osu.Game.Configuration;
+ using osu.Game.Graphics;
+@@ -556,6 +557,33 @@ public abstract partial class HitObjectComposer : CompositeDrawable
+     {
+         internal const int MaxPinnedSelection = 64;
+
++        // Only copy authored data. The editor regenerates defaults and nested
++        // objects. Unknown types retain the existing typed JSON clipboard.
++        protected virtual HitObject? CloneForClipboard(HitObject item) => null;
++
++        protected static IList<IList<HitSampleInfo>> CloneSamples(IList<IList<HitSampleInfo>> nodes)
++            => nodes.Select(node => (IList<HitSampleInfo>)node.ToList()).ToList();
++
++        internal ClipboardContent? Snapshot(IList<HitObject> items)
++        {
++            var result = new HitObject[items.Count];
++
++            for (int i = 0; i < items.Count; i++)
++            {
++                var item = items[i];
++                var copy = CloneForClipboard(item);
++                if (copy == null || copy.GetType() != item.GetType())
++                    return null;
++
++                copy.StartTime = item.StartTime;
++                // The setter copies the list. HitSampleInfo is immutable.
++                copy.Samples = item.Samples;
++                result[i] = copy;
++            }
++
++            return new ClipboardContent { HitObjects = result };
++        }
++
+         public const float TOOLBOX_CONTRACTED_SIZE_LEFT = 60;
+         public const float TOOLBOX_CONTRACTED_SIZE_RIGHT = 120;
+
+diff --git a/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs b/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs
+index 813381d..1e3ebe1 100644
+--- a/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs
++++ b/osu.Game/Screens/Edit/Compose/Components/SelectionHandler.cs
+@@ -385,19 +385,28 @@ protected virtual void OnSelectionChanged()
+         {
+         }
+
++        // A ruleset can provide bounds for objects outside the drawable lifetime window.
++        protected RectangleF? ModelSelectionBounds { get; set; }
++        protected bool IsLargeSelection => SelectedItems.Count > HitObjectComposer.MaxPinnedSelection;
++
+         protected override void Update()
+         {
+             base.Update();
+
+             updateBoxVisibility();
+-            if (selectedBlueprints.Count == 0)
+-                return;
++            RectangleF selectionRect;
++            if (ModelSelectionBounds is RectangleF bounds)
++                selectionRect = bounds;
++            else
++            {
++                if (selectedBlueprints.Count == 0)
++                    return;
+
+-            // Move the rectangle to cover the items
+-            RectangleF selectionRect = ToLocalSpace(selectedBlueprints[0].SelectionQuad).AABBFloat;
++                selectionRect = ToLocalSpace(selectedBlueprints[0].SelectionQuad).AABBFloat;
+
+-            for (int i = 1; i < selectedBlueprints.Count; i++)
+-                selectionRect = RectangleF.Union(selectionRect, ToLocalSpace(selectedBlueprints[i].SelectionQuad).AABBFloat);
++                for (int i = 1; i < selectedBlueprints.Count; i++)
++                    selectionRect = RectangleF.Union(selectionRect, ToLocalSpace(selectedBlueprints[i].SelectionQuad).AABBFloat);
++            }
+
+             selectionRect = selectionRect.Inflate(INFLATE_SIZE);
+
+@@ -410,7 +419,7 @@ protected override void Update()
+         // The logical selection can stay non-empty even when no selected objects are on screen.
+         private void updateBoxVisibility()
+         {
+-            SelectionBox.Alpha = selectedBlueprints.Count > 0 && SelectedItems.Count > 0 ? 1 : 0;
++            SelectionBox.Alpha = (ModelSelectionBounds.HasValue || selectedBlueprints.Count > 0) && SelectedItems.Count > 0 ? 1 : 0;
+         }
+
+         #region Context Menu
+diff --git a/osu.Game/Screens/Edit/Compose/ComposeScreen.cs b/osu.Game/Screens/Edit/Compose/ComposeScreen.cs
+index 00690c6..1c7af67 100644
+--- a/osu.Game/Screens/Edit/Compose/ComposeScreen.cs
++++ b/osu.Game/Screens/Edit/Compose/ComposeScreen.cs
+@@ -36,6 +36,7 @@ public partial class ComposeScreen : EditorScreenWithTimeline, IGameplaySettings
+
+         private Bindable<string> clipboard { get; set; }
+
++        private Bindable<ClipboardContent> snapshot;
+         private HitObjectComposer composer;
+
+         public ComposeScreen()
+@@ -105,6 +106,7 @@ private Drawable wrapSkinnableContent(Drawable content)
+         private void load(EditorClipboard clipboard)
+         {
+             this.clipboard = clipboard.Content.GetBoundCopy();
++            snapshot = clipboard.Snapshot.GetBoundCopy();
+         }
+
+         protected override void LoadComplete()
+@@ -117,6 +119,7 @@ protected override void LoadComplete()
+
+             EditorBeatmap.SelectedHitObjects.BindCollectionChanged((_, _) => updateClipboardActionAvailability());
+             clipboard.BindValueChanged(_ => updateClipboardActionAvailability());
++            snapshot.BindValueChanged(_ => updateClipboardActionAvailability());
+             composer.OnLoadComplete += _ => updateClipboardActionAvailability();
+             updateClipboardActionAvailability();
+         }
+@@ -143,7 +146,11 @@ public override void Copy()
+             hostClipboard.SetText(getTimestamp());
+
+             if (CanCopy.Value)
+-                clipboard.Value = new ClipboardContent(EditorBeatmap).Serialize();
++            {
++                var copy = composer.Snapshot(EditorBeatmap.SelectedHitObjects);
++                clipboard.Value = copy == null ? new ClipboardContent(EditorBeatmap).Serialize() : string.Empty;
++                snapshot.Value = copy;
++            }
+         }
+
+         public override void Paste()
+@@ -151,7 +158,10 @@ public override void Paste()
+             if (!CanPaste.Value)
+                 return;
+
+-            var objects = clipboard.Value.Deserialize<ClipboardContent>().HitObjects;
++            // A paste may be moved, cut or edited. Always give it independent objects.
++            var objects = snapshot.Value == null
++                ? clipboard.Value.Deserialize<ClipboardContent>().HitObjects
++                : composer.Snapshot(snapshot.Value.HitObjects).HitObjects;
+
+             Debug.Assert(objects.Any());
+
+@@ -173,7 +183,7 @@ public override void Paste()
+         private void updateClipboardActionAvailability()
+         {
+             CanCut.Value = CanCopy.Value = EditorBeatmap.SelectedHitObjects.Any();
+-            CanPaste.Value = composer.IsLoaded && !string.IsNullOrEmpty(clipboard.Value);
++            CanPaste.Value = composer.IsLoaded && (snapshot.Value != null || !string.IsNullOrEmpty(clipboard.Value));
+         }
+
+         private string getTimestamp()
+diff --git a/osu.Game/Screens/Edit/Editor.cs b/osu.Game/Screens/Edit/Editor.cs
+index 353585a..9cc6f90 100644
+--- a/osu.Game/Screens/Edit/Editor.cs
++++ b/osu.Game/Screens/Edit/Editor.cs
+@@ -521,7 +521,8 @@ protected override void Dispose(bool isDisposing)
+         {
+             Mode = Mode.Value,
+             Time = clock.CurrentTimeAccurate,
+-            ClipboardContent = nextRuleset == null || editorBeatmap.BeatmapInfo.Ruleset.ShortName == nextRuleset.ShortName ? Clipboard.Content.Value : string.Empty
++            ClipboardContent = nextRuleset == null || editorBeatmap.BeatmapInfo.Ruleset.ShortName == nextRuleset.ShortName ? Clipboard.Content.Value : string.Empty,
++            Snapshot = nextRuleset == null || editorBeatmap.BeatmapInfo.Ruleset.ShortName == nextRuleset.ShortName ? Clipboard.Snapshot.Value : null
+         };
+
+         /// <summary>
+@@ -533,6 +534,7 @@ public void RestoreState([NotNull] EditorState state) => Schedule(() =>
+             Mode.Value = state.Mode;
+             clock.Seek(state.Time);
+             Clipboard.Content.Value = state.ClipboardContent;
++            Clipboard.Snapshot.Value = state.Snapshot;
+         });
+
+         public void TestGameplay()
+diff --git a/osu.Game/Screens/Edit/EditorClipboard.cs b/osu.Game/Screens/Edit/EditorClipboard.cs
+index af30361..8f04276 100644
+--- a/osu.Game/Screens/Edit/EditorClipboard.cs
++++ b/osu.Game/Screens/Edit/EditorClipboard.cs
+@@ -10,6 +10,8 @@ namespace osu.Game.Screens.Edit
+     /// </summary>
+     public class EditorClipboard
+     {
++        internal Bindable<ClipboardContent?> Snapshot { get; } = new Bindable<ClipboardContent?>();
++
+         public Bindable<string> Content { get; } = new Bindable<string>();
+     }
+ }
+diff --git a/osu.Game/Screens/Edit/EditorState.cs b/osu.Game/Screens/Edit/EditorState.cs
+index 05b8653..42be10b 100644
+--- a/osu.Game/Screens/Edit/EditorState.cs
++++ b/osu.Game/Screens/Edit/EditorState.cs
+@@ -22,5 +22,7 @@ public class EditorState
+         /// The editor clipboard content.
+         /// </summary>
+         public string ClipboardContent { get; set; } = string.Empty;
++
++        internal ClipboardContent? Snapshot { get; set; }
+     }
+ }

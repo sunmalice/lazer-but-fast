@@ -16,6 +16,12 @@ The output estimate uses timestamps for mixed spans, the SDL stream queue and th
 
 With frame diagnostics enabled, each `[AudioTiming]` record includes the selected driver, output estimate, timing adjustment (`clock_lead_ms`), cumulative callback and sample counts, the count of samples placed after the first frame, active track count, first active track's source position and effective speed, and the smoothed percentage of a callback period used by the mixer. Device 0 means silent fallback. The driver field identifies the audio subsystem even in fallback.
 
-This is an experimental desktop implementation. Decoding happens outside the mixer lock, but a full clip is decoded into RAM before use. Long tracks can load more slowly and increase memory use. Decoding is limited to 1 GiB of PCM per clip. The modulation effects are approximations. The compatibility layer implements the calls used by this pinned version of the game. It is not a general-purpose replacement library for other clients or plugins.
+The game prepares first-hit input and judgement methods during loading and queues confirmed hits before skin animations. In the performance log, `[HitTiming]` reports the number of timed hits, average signed error in beatmap milliseconds and count of late hits for groups of 32 and on exit. Positive means late. These are judgement statistics, separate from output latency. Replays are excluded.
+
+## Loading
+
+Long MP3, Vorbis and 16-bit little-endian PCM tracks can begin playing before the entire track is decoded. The loader indexes packets from the game stream and prioritises the requested playback region on a cancellable worker. Playback waits for a complete PCM block without advancing through unavailable samples. This applies to tracks longer than ten seconds with usable timestamps and at most 96 MiB of input. Short clips, waveform analysis, unsupported indexes and other formats use full decoding. Simple PCM16 WAV samples bypass format probing. File access and decoding run outside the mixer lock.
+
+This experimental desktop implementation can still use up to 1 GiB of PCM per clip plus the encoded data during loading. The modulation effects are approximations. The compatibility layer implements the calls used by this pinned version of the game. It is not a general-purpose replacement library for other clients or plugins.
 
 Run `audio/test.sh dist/audio` after building to exercise the mixer and decoder against locally generated test signals. This test needs a system ffmpeg executable with WAV, MP3, Vorbis and FLAC encoders.

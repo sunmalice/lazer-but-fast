@@ -14,7 +14,9 @@ PipeWire requests 64-frame buffers and calibrates the song clock to the previous
 
 ## Editor selections
 
-Ctrl+A and drag selection keep the complete selection in the beatmap. With more than 64 selected objects, the editor draws outlines and snap handles for the objects around the playhead. Seek to an object to see its outline. The total count, range and bulk edits continue to use the whole selection. Smaller selections retain their cross-time visuals.
+Ctrl+A selects objects across the entire difficulty. Above 64 objects, the osu! playfield shows a cached overview of selected positions and slider endpoints, with a bounding box for the full selection. Detailed outlines and snap handles follow the playhead. Overlapping markers share a location. The count, clipboard and bulk edits use the complete selection.
+
+Ctrl+C copies an independent snapshot of authored object data in all four built-in rulesets. Each paste creates new objects. Unknown types use the previous JSON format. The operating system clipboard still receives the formatted timestamp. Pasting large groups can still pause the editor while it rebuilds the beatmap.
 
 ## Run the AppImage
 
@@ -97,10 +99,20 @@ audio/test.sh dist/audio
     SDL_AUDIO_DRIVER=dummy dotnet test "$project" -c Release --no-build \
         --filter 'FullyQualifiedName~FrameLimitsTest|FullyQualifiedName~InterpolatingFramedClockTest|FullyQualifiedName~FrameTimingsTest|FullyQualifiedName~SdlGpuPresentModeTest|FullyQualifiedName~Graphics.RendererTest|FullyQualifiedName~TestSdlGpuShaderStageLinkage|FullyQualifiedName~TrackBassTest|FullyQualifiedName~SampleBassTest|FullyQualifiedName~BassAudioMixerTest|FullyQualifiedName~SampleBassInitTest'
 )
-(cd dist/game && dotnet build osu.Game/osu.Game.csproj -c Release -p:ContinuousIntegrationBuild=true)
+(
+    targets="$PWD/tools/rulesets-linux.targets"
+    cd dist/game
+    dotnet build osu.Game/osu.Game.csproj -c Release -p:ContinuousIntegrationBuild=true
+    for rule in Osu Catch Taiko Mania; do
+        project="osu.Game.Rulesets.$rule/osu.Game.Rulesets.$rule.csproj"
+        dotnet restore "$project"
+        dotnet build "$project" -c Release -m:1 --no-restore --no-dependencies \
+            -p:CustomAfterMicrosoftCommonTargets="$targets" -p:ContinuousIntegrationBuild=true
+    done
+)
 tools/package-linux.sh "$base" dist/fw/osu.Framework/bin/Release/net10.0 \
     dist/game/osu.Game/bin/Release/net10.0 dist/audio \
     dist/lazer-but-fast-immediate-x86_64.AppImage --diagnostics
 ```
 
-The preparation helper modifies the scratch game project to reference the patched framework and the matching resource assembly from the original client. The packaging helper checks the release hash, replaces the game and framework assemblies, swaps the native audio libraries, preserves the upstream SDL build and verifies the embedded binaries. Build on a system with a compatible glibc and libstdc++ baseline for the target machine.
+The preparation helper modifies the scratch game project to reference the patched framework and the matching resource assembly from the original client. The packaging helper checks the release hash, replaces the framework, game and four built-in ruleset assemblies, swaps the native audio libraries, preserves the upstream SDL build and verifies the embedded binaries. Build on a system with a compatible glibc and libstdc++ baseline for the target machine.

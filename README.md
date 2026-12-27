@@ -126,6 +126,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0031](patches/osu-framework/0031-clock-steering.patch) Bound small drift corrections on interpolated clocks.
 - [0032](patches/osu-framework/0032-linux-sdl-audio.patch) Connect the audio thread, sample scheduling, song clock and diagnostic logs to the bundled SDL3 engine.
 - [0033](patches/osu-framework/0033-sdl-audio-update-rate.patch) Reduce the wait for newly queued samples on the active SDL audio thread.
+- [0034](patches/osu-framework/0034-direct-sdl-file-input.patch) Avoid redundant file buffering while indexing SDL tracks.
 
 ### SDL
 
@@ -162,6 +163,8 @@ Every measured number came from my setup, during my profiling while running the 
 - [0026](patches/osu/0026-schedule-live-hitsounds.patch) Pass input capture timestamps to the mixer during live input dispatch.
 - [0027](patches/osu/0027-virtualise-large-editor-selections.patch) Keep bulk selections in the editor model while recycling offscreen visuals.
 - [0028](patches/osu/0028-schedule-gameplay-samples.patch) Carry gameplay step timestamps to the mixer for sounds triggered during updates.
+- [0029](patches/osu/0029-prepare-first-hit.patch) Prepare the first-hit code path during load, queue audio before skin animations and log grouped hit errors.
+- [0030](patches/osu/0030-editor-clipboard-and-overview.patch) Copy authored hit objects directly and retain selection bounds and markers across the map.
 
 ## Licence and trademark
 

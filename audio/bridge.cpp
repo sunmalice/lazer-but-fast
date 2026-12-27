@@ -100,7 +100,9 @@ int addVoice(std::shared_ptr<Clip> clip, bool sample, int flags) {
 int decode(Input input, bool sample, int flags) {
     error = 0;
     try {
-        auto clip = Decoder().decode(input); // File I/O and decode stay outside the callback lock.
+        auto clip = sample ? pcmSample(input) : nullptr;
+        // Waveform readers request float data and must have random access immediately.
+        if (!clip) clip = Decoder().decode(input, !sample && !(flags & 256));
         if (!clip) { error = 41; return 0; }
         std::lock_guard lock(gate);
         if (!sample) return addVoice(std::move(clip), false, flags);
