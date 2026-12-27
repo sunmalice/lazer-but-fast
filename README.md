@@ -2,9 +2,9 @@
 
 This is an unofficial patchset and proof-of-concept build for osu!lazer. It is not affiliated with, endorsed by, or supported by ppy Pty Ltd. Unofficial builds cannot submit scores to official osu! leaderboards.
 
-## Linux Immediate mode
+## Linux performance and audio
 
-This fork adds `OSU_SDLGPU_PRESENT_MODE` for Linux Vulkan. The custom AppImage prefers Immediate when VSync is off. You can compare Mailbox without installing MangoHud. See [Linux launch and build instructions](LINUX.md).
+Select **Graphics → Frame limiter → Uncapped** to lift the 1,000 FPS limit. The previous **Basically unlimited** option keeps its ceiling. The [Linux audio engine](audio/README.md) uses SDL3, FFmpeg and SoundTouch. This fork also adds `OSU_SDLGPU_PRESENT_MODE` for Linux Vulkan. The custom AppImage prefers Immediate when VSync is off. You can compare Mailbox without installing MangoHud. See [Linux launch and build instructions](LINUX.md).
 
 [Original upstream downloads for Windows, Linux and macOS](https://github.com/shavitush/lazer-but-fast/releases/latest) use the upstream renderer settings.
 
@@ -121,6 +121,10 @@ Every measured number came from my setup, during my profiling while running the 
 - [0026](patches/osu-framework/0026-timestamped-input-events.patch) Capture hardware event timestamps in SDL3 (converting `SDL_GetTicksNS` to `Stopwatch` ticks), SDL2, `WindowsMouseHandler`, and all `InputHandler` queues with atomic monotonic clamping, propagate `Timestamp` through `InputState`, `UIEvent`, `InputManager`, and `PassThroughInputManager`, and drain pending events across handlers in chronological order when `UseTimestampedInput` is enabled.
 - [0027](patches/osu-framework/0027-linux-present-mode.patch) Allow a per-launch Linux presentation preference, fall back to supported modes, and log the mode SDL accepted.
 - [0028](patches/osu-framework/0028-frame-timings.patch) Log optional two-second summaries of game updates, drawing, GPU waits, window scheduling and SDL submission. See [frame timing diagnostics](LINUX.md#frame-timing-diagnostics).
+- [0029](patches/osu-framework/0029-uncapped-frame-limiter.patch) Add Uncapped and allow multiple presentations within one input tick.
+- [0030](patches/osu-framework/0030-reuse-completed-gpu-fences.patch) Defer fence queries until needed and share their completion state across the draw and presentation threads.
+- [0031](patches/osu-framework/0031-clock-steering.patch) Bound small drift corrections on interpolated clocks.
+- [0032](patches/osu-framework/0032-linux-sdl-audio.patch) Connect the audio thread, sample scheduling, song clock and diagnostic logs to the bundled SDL3 engine.
 
 ### SDL
 
@@ -153,6 +157,8 @@ Every measured number came from my setup, during my profiling while running the 
 - [0022](patches/osu/0022-compiled-storyboard-rendering.patch) Compile contiguous runs of storyboard sprites and animations into immutable flat timelines with folded constants and loops, sorted lifetime events, and terminal invisible-tail retirement in `StoryboardTimeline`, evaluate active batches on persistent zero-allocation workers in `CompiledStoryboardSpriteBatch` with pre-sized draw-thread buffers, and submit coalesced texture and blend runs via `IRenderer.DrawTexturedQuads`; on beatmap 1006822 (77,011 storyboard elements, `02:43` to `03:12`), this cuts load time from 3,229 ms to 889 ms, lifts peak-section average FPS from 95.8 to 6,747.5 Update and 1,501.7 Draw (7,832.9 Draw on the retired `03:12` to `03:18` tail), and cuts Gen1 pauses from 12 to 1.
 - [0023](patches/osu/0023-timestamped-input-events.patch) Anchor wall-clock `Stopwatch` ticks to beatmap time in `FramedBeatmapClock`, step `FrameStabilityContainer` and `RulesetInputManager` through queued timestamped inputs on the integer millisecond grid so hit timing stays independent of frame rate and stalls, guard `DrawableHoldNote.OnReleased` for same-frame press and release sequences, and expose the `Timestamped input` toggle (enabled by default) in the Performance settings section.
 - [0024](patches/osu/0024-mania-hold-note-optimizations.patch) Flatten `DrawableHoldNote` container hierarchy with cached layout geometry and lazy sliding samples, disable non-positional input traversal on `DrawableHoldNoteHead` and `DrawableHoldNoteTail`, consolidate `LegacyBodyPiece` and `LegacyNotePiece` animations onto shared `Column` hold lights, replace LINQ lookups in `OrderedHitPolicy` with allocation-free `HitObjectContainer` helpers, and cache current-time positions and interval indices in `SequentialScrollAlgorithm`.
+- [0025](patches/osu/0025-fractional-input-and-clock.patch) Keep fractional input times instead of rounding live presses and releases to milliseconds. Steer the Linux song clock toward the estimated output position.
+- [0026](patches/osu/0026-schedule-live-hitsounds.patch) Pass input capture timestamps to the mixer during live input dispatch.
 
 ## Licence and trademark
 

@@ -1,0 +1,82 @@
+From bb652145c795a4b54522643ea17dddfce0964abc Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:25:51 +0300
+Subject: [PATCH] Carry live input capture time into hitsound playback
+
+---
+ .../Sections/PerformanceExperimentSection.cs         |  4 ++--
+ osu.Game/Rulesets/UI/FrameStabilityContainer.cs      |  2 +-
+ osu.Game/Rulesets/UI/RulesetInputManager.cs          | 12 +++++++++++-
+ 3 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
+index b41fbd4..d77cd7a 100644
+--- a/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
++++ b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
+@@ -143,15 +143,15 @@ private void load(OsuConfigManager config)
+                 {
+                     new SettingsItemV2(new FormCheckBox
+                     {
+                         Caption = @"Pause 1 Hz audio device polling during gameplay",
+-                        HintText = @"Suspends background BASS device enumeration while actively playing a beatmap.",
++                        HintText = @"Suspends background audio device enumeration while actively playing a beatmap.",
+                         Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentPauseAudioDevicePolling),
+                     }),
+                     new SettingsItemV2(new FormCheckBox
+                     {
+                         Caption = @"Throttle audio amplitude/FFT updates to 60 Hz",
+-                        HintText = @"Limits BASS level and FFT reads to 60 Hz instead of running on every audio frame.",
++                        HintText = @"Limits audio level and FFT reads to 60 Hz instead of running on every audio frame.",
+                         Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentThrottleBassAmplitude),
+                     }),
+                     new SettingsItemV2(new FormCheckBox
+                     {
+diff --git a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
+index 1e6efac..2070a0d 100644
+--- a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
++++ b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
+@@ -282,9 +282,9 @@ private void updateClock(IFrameStableInputQueue? liveInputs = null, double? live
+             {
+                 if (invalidBassTimeLogCount < 10)
+                 {
+                     invalidBassTimeLogCount++;
+-                    Logger.Log("Ignoring likely invalid time value provided by BASS during gameplay");
++                    Logger.Log("Ignoring likely invalid time value provided by the audio clock during gameplay");
+                     Logger.Log($"- provided: {referenceClock.CurrentTime:N2}");
+                     Logger.Log($"- expected: {proposedTime:N2}");
+                 }
+
+diff --git a/osu.Game/Rulesets/UI/RulesetInputManager.cs b/osu.Game/Rulesets/UI/RulesetInputManager.cs
+index 424bdcf..763488f 100644
+--- a/osu.Game/Rulesets/UI/RulesetInputManager.cs
++++ b/osu.Game/Rulesets/UI/RulesetInputManager.cs
+@@ -4,8 +4,9 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Linq;
+ using osu.Framework.Allocation;
++using osu.Framework.Audio;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Input;
+@@ -246,9 +247,18 @@ private void dispatchInputsUpTo(double time)
+                 pendingParentInputHead++;
+                 if (!HasPendingParentInputs)
+                     discardPendingParentInputs();
+
+-                ApplyInput(entry.Input, entry.WallTimestamp);
++                long previousTimestamp = SdlAudio.InputTimestamp;
++                try
++                {
++                    SdlAudio.InputTimestamp = entry.WallTimestamp;
++                    ApplyInput(entry.Input, entry.WallTimestamp);
++                }
++                finally
++                {
++                    SdlAudio.InputTimestamp = previousTimestamp;
++                }
+             }
+         }
+
+         private void flushPendingParentInputs() => dispatchInputsUpTo(double.PositiveInfinity);

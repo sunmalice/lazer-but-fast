@@ -1,0 +1,167 @@
+From 6c3e538794ca9f35b562b029e27394c19eaf8d73 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:09:21 +0300
+Subject: [PATCH] Add an opt-in uncapped limiter and allow presents between
+ input ticks
+
+---
+ .../Platform/FrameLimitsTest.cs               | 33 +++++++++++++++++++
+ osu.Framework/Configuration/FrameSync.cs      |  3 ++
+ osu.Framework/Game.cs                         |  2 +-
+ osu.Framework/Platform/GameHost.cs            | 30 +++++++++++------
+ 4 files changed, 57 insertions(+), 11 deletions(-)
+ create mode 100644 osu.Framework.Tests/Platform/FrameLimitsTest.cs
+
+diff --git a/osu.Framework.Tests/Platform/FrameLimitsTest.cs b/osu.Framework.Tests/Platform/FrameLimitsTest.cs
+new file mode 100644
+index 0000000..314ede2
+--- /dev/null
++++ b/osu.Framework.Tests/Platform/FrameLimitsTest.cs
+@@ -0,0 +1,33 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using NUnit.Framework;
++using osu.Framework.Configuration;
++using osu.Framework.Platform;
++
++namespace osu.Framework.Tests.Platform
++{
++    [TestFixture]
++    public class FrameLimitsTest
++    {
++        [TestCase(ExecutionMode.MultiThreaded)]
++        [TestCase(ExecutionMode.SingleThread)]
++        public void TestUncapped(ExecutionMode execution)
++        {
++            Assert.That(GameHost.GetFrameLimits(FrameSync.Uncapped, 240, execution, false), Is.EqualTo((0d, 0d)));
++            Assert.That(GameHost.GetFrameLimits(FrameSync.Unlimited, 240, execution, false), Is.EqualTo((1000d, 1000d)));
++            Assert.That(GameHost.GetFrameLimits(FrameSync.Unlimited, 240, execution, true), Is.EqualTo(((double)int.MaxValue, (double)int.MaxValue)));
++        }
++
++        [TestCase(FrameSync.VSync, 240, 1000, 960)]
++        [TestCase(FrameSync.Limit2x, 240, 480, 960)]
++        [TestCase(FrameSync.Limit4x, 240, 960, 1000)]
++        [TestCase(FrameSync.Limit8x, 240, 1000, 1000)]
++        [TestCase(FrameSync.Limit2x, 0, 120, 240)]
++        public void TestExistingModes(FrameSync mode, double refresh, double draw, double update)
++        {
++            Assert.That(GameHost.GetFrameLimits(mode, refresh, ExecutionMode.MultiThreaded, false), Is.EqualTo((draw, update)));
++            Assert.That(GameHost.GetFrameLimits(mode, refresh, ExecutionMode.SingleThread, false), Is.EqualTo((draw, draw)));
++        }
++    }
++}
+diff --git a/osu.Framework/Configuration/FrameSync.cs b/osu.Framework/Configuration/FrameSync.cs
+index 6b27b3b..bed8e50 100644
+--- a/osu.Framework/Configuration/FrameSync.cs
++++ b/osu.Framework/Configuration/FrameSync.cs
+@@ -26,5 +26,8 @@ public enum FrameSync
+
+         [Description("Basically unlimited")]
+         Unlimited,
++
++        [Description("Uncapped")]
++        Uncapped,
+     }
+ }
+diff --git a/osu.Framework/Game.cs b/osu.Framework/Game.cs
+index f3df452..951c21a 100644
+--- a/osu.Framework/Game.cs
++++ b/osu.Framework/Game.cs
+@@ -398,7 +398,7 @@ public bool OnPressed(KeyBindingPressEvent<FrameworkAction> e)
+                 case FrameworkAction.CycleFrameSync:
+                     var nextFrameSync = frameSyncMode.Value + 1;
+
+-                    if (nextFrameSync > FrameSync.Unlimited)
++                    if (nextFrameSync > FrameSync.Uncapped)
+                         nextFrameSync = FrameSync.VSync;
+
+                     frameSyncMode.Value = nextFrameSync;
+diff --git a/osu.Framework/Platform/GameHost.cs b/osu.Framework/Platform/GameHost.cs
+index 6629e25..73ee88b 100644
+--- a/osu.Framework/Platform/GameHost.cs
++++ b/osu.Framework/Platform/GameHost.cs
+@@ -685,6 +685,9 @@ private bool presentPendingFrame()
+             return presented;
+         }
+
++        // Input can stay at its normal rate while the window presents multiple ready draws.
++        private bool allowMultiplePresents => AllowBenchmarkUnlimitedFrames || (frameSyncMode?.Value == FrameSync.Uncapped && IsActive.Value);
++
+         private bool waitForInputTickOrPresent(TimeSpan duration)
+         {
+             if (DrawThread?.Thread == null)
+@@ -695,7 +698,7 @@ private bool waitForInputTickOrPresent(TimeSpan duration)
+
+             while (true)
+             {
+-                bool canPresent = !swapDeferred && (AllowBenchmarkUnlimitedFrames || !presentedThisWindowUpdate);
++                bool canPresent = !swapDeferred && (allowMultiplePresents || !presentedThisWindowUpdate);
+
+                 if (canPresent && frameReady.IsSet)
+                 {
+@@ -706,7 +709,7 @@ private bool waitForInputTickOrPresent(TimeSpan duration)
+                     }
+                     else
+                     {
+-                        canPresent = AllowBenchmarkUnlimitedFrames;
++                        canPresent = allowMultiplePresents;
+                     }
+                 }
+
+@@ -1250,7 +1253,7 @@ private void windowUpdate()
+
+             threadRunner.RunMainLoop();
+
+-            if (!swapDeferred && (AllowBenchmarkUnlimitedFrames || !presentedThisWindowUpdate) && frameReady.IsSet)
++            if (!swapDeferred && (allowMultiplePresents || !presentedThisWindowUpdate) && frameReady.IsSet)
+                 presentPendingFrame();
+
+             if (frameTimings != null)
+@@ -1465,7 +1468,17 @@ private void updateFrameSyncMode()
+             if (Window == null)
+                 return;
+
+-            double refreshRate = Window.CurrentDisplayMode.Value.RefreshRate;
++            setVSyncMode();
++            var limits = GetFrameLimits(frameSyncMode.Value, Window.CurrentDisplayMode.Value.RefreshRate, executionMode.Value, AllowBenchmarkUnlimitedFrames);
++            MaximumDrawHz = limits.Draw;
++            MaximumUpdateHz = limits.Update;
++        }
++
++        internal static (double Draw, double Update) GetFrameLimits(FrameSync mode, double refreshRate, ExecutionMode execution, bool benchmark)
++        {
++            // GameThread uses zero to disable throttling. Its inactive rate remains independent.
++            if (mode == FrameSync.Uncapped)
++                return (0, 0);
+
+             // For invalid refresh rates let's assume 60 Hz as it is most common.
+             if (refreshRate <= 0)
+@@ -1474,9 +1487,7 @@ private void updateFrameSyncMode()
+             double drawLimiter = refreshRate;
+             double updateLimiter = drawLimiter * 2;
+
+-            setVSyncMode();
+-
+-            switch (frameSyncMode.Value)
++            switch (mode)
+             {
+                 case FrameSync.VSync:
+                     drawLimiter = int.MaxValue;
+@@ -1512,14 +1523,13 @@ private void updateFrameSyncMode()
+                     break;
+             }
+
+-            if (!AllowBenchmarkUnlimitedFrames)
++            if (!benchmark)
+             {
+                 drawLimiter = Math.Min(maximum_sane_fps, drawLimiter);
+                 updateLimiter = Math.Min(maximum_sane_fps, updateLimiter);
+             }
+
+-            MaximumDrawHz = drawLimiter;
+-            MaximumUpdateHz = executionMode.Value == ExecutionMode.SingleThread ? drawLimiter : updateLimiter;
++            return (drawLimiter, execution == ExecutionMode.SingleThread ? drawLimiter : updateLimiter);
+         }
+
+         private void setVSyncMode()

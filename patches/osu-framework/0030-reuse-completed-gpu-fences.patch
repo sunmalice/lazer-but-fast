@@ -1,0 +1,80 @@
+From 0a2dbd005d0e7573c8d25b38610fcd000fbf6a56 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:10:00 +0300
+Subject: [PATCH] Avoid polling an already-signalled Vulkan fence and defer
+ checks until the queue is full
+
+---
+ .../Graphics/SdlGpu/SdlGpuRenderer.cs         | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
+index e273158..0907134 100644
+--- a/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
++++ b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
+@@ -73,8 +73,11 @@ internal sealed unsafe class SdlGpuRenderer : Renderer, IDisposable
+         private volatile bool verticalSync = true;
+         private volatile bool swapchainParamsDirty;
+         private uint allowedFramesInFlight = 2;
+         private readonly IntPtr[] inFlightFences = new IntPtr[max_frames_in_flight];
++        // The draw thread checks readiness before handing the frame to the window thread.
++        // Carry the result with this slot until release so we never re-query a signalled fence.
++        private readonly bool[] completedFences = new bool[max_frames_in_flight];
+         private int inFlightHead;
+         private int inFlightCount;
+
+         private int effectiveFrameLimit => (int)(verticalSync ? Math.Min(allowedFramesInFlight, 2u) : allowedFramesInFlight);
+@@ -396,12 +399,12 @@ private static IntPtr submitAndAcquireFence(IntPtr cmd)
+             => requireHandle(SdlGpuNative.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd), nameof(SdlGpuNative.SDL_SubmitGPUCommandBufferAndAcquireFence));
+
+         private void reclaimCompletedFences()
+         {
+-            while (inFlightCount > 0)
++            while (inFlightCount >= effectiveFrameLimit)
+             {
+                 IntPtr oldest = inFlightFences[inFlightHead];
+-                if (oldest != IntPtr.Zero && SdlGpuNative.SDL_QueryGPUFence(Device, oldest) == 0)
++                if (!isFenceComplete(inFlightHead))
+                     break;
+
+                 if (oldest != IntPtr.Zero)
+                 {
+@@ -416,8 +419,9 @@ private void reclaimCompletedFences()
+
+         private void trackInFlightFence(IntPtr fence)
+         {
+             int tail = (inFlightHead + inFlightCount) % max_frames_in_flight;
++            completedFences[tail] = false;
+             inFlightFences[tail] = fence;
+             inFlightCount++;
+         }
+
+@@ -1736,8 +1740,16 @@ private void unmapTransferBuffers()
+                 }
+             }
+         }
+
++        private bool isFenceComplete(int index)
++        {
++            if (completedFences[index] || inFlightFences[index] == IntPtr.Zero)
++                return true;
++
++            return completedFences[index] = SdlGpuNative.SDL_QueryGPUFence(Device, inFlightFences[index]) != 0;
++        }
++
+         protected internal override bool IsReadyForSwap
+         {
+             get
+             {
+@@ -1745,10 +1757,9 @@ protected internal override bool IsReadyForSwap
+                 if (Device == IntPtr.Zero || inFlightCount < limit)
+                     return true;
+
+                 int fenceIndex = (inFlightHead + inFlightCount - limit) % max_frames_in_flight;
+-                IntPtr fence = inFlightFences[fenceIndex];
+-                return fence == IntPtr.Zero || SdlGpuNative.SDL_QueryGPUFence(Device, fence) != 0;
++                return isFenceComplete(fenceIndex);
+             }
+         }
+
+         protected internal override void SwapBuffers()

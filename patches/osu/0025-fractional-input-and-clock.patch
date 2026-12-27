@@ -1,0 +1,103 @@
+From ca6a353994fe50aefc455b127bc79f62d07e04ef Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:10:27 +0300
+Subject: [PATCH] Preserve fractional press and release times, steer the Linux
+ song clock and free editor streams
+
+---
+ osu.Game/Beatmaps/FramedBeatmapClock.cs                |  4 +++-
+ .../Settings/Sections/PerformanceExperimentSection.cs  |  2 +-
+ .../Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs    |  3 ++-
+ osu.Game/Rulesets/UI/FrameStabilityContainer.cs        |  2 +-
+ osu.Game/Rulesets/UI/RulesetInputManager.cs            | 10 ++++------
+ 5 files changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/osu.Game/Beatmaps/FramedBeatmapClock.cs b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+index 227fd39..5e51c27 100644
+--- a/osu.Game/Beatmaps/FramedBeatmapClock.cs
++++ b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+@@ -95,7 +95,9 @@ public FramedBeatmapClock(bool applyOffsets, bool requireDecoupling, IClock? sou
+             // high precision times (on windows there's generally only 5-10ms reporting intervals, as an example).
+             interpolatedTrack = new InterpolatingFramedClock(decoupledTrack)
+             {
+-                DriftRecoveryHalfLife = 80,
++                // Smooth small output-queue fluctuations without changing the actual track rate.
++                DriftRecoveryHalfLife = RuntimeInfo.OS == RuntimeInfo.Platform.Linux ? 45 : 80,
++                MaximumRateCorrection = RuntimeInfo.OS == RuntimeInfo.Platform.Linux ? 0.01 : double.PositiveInfinity,
+             };
+
+             if (applyOffsets)
+diff --git a/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
+index bd888ac..b41fbd4 100644
+--- a/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
++++ b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
+@@ -88,7 +88,7 @@ private void load(OsuConfigManager config)
+                     new SettingsItemV2(new FormCheckBox
+                     {
+                         Caption = @"Use timestamped gameplay input",
+-                        HintText = @"Maps input capture timestamps onto beatmap time and steps live gameplay to each press or release timestamp (1 ms grid).",
++                        HintText = @"Maps input capture timestamps onto beatmap time and steps live gameplay to each press or release timestamp (sub-millisecond precision).",
+                         Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentTimestampedInput),
+                     }),
+                     new SettingsItemV2(new FormCheckBox
+diff --git a/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs b/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs
+index 563e188..49f79ed 100644
+--- a/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs
++++ b/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs
+@@ -34,13 +34,14 @@ public IEnumerable<Issue> Run(BeatmapVerifierContext context)
+                         if (data == null)
+                             continue;
+
+-                        var fileCallbacks = new FileCallbacks(new DataStreamFileProcedures(data));
++                        using var fileCallbacks = new FileCallbacks(new DataStreamFileProcedures(data));
+                         int decodeStream = Bass.CreateStream(StreamSystem.NoBuffer, BassFlags.Decode | BassFlags.Prescan, fileCallbacks.Callbacks, fileCallbacks.Handle);
+
+                         if (decodeStream == 0) continue;
+
+                         long length = Bass.ChannelGetLength(decodeStream);
+                         double ms = Bass.ChannelBytes2Seconds(decodeStream, length) * 1000;
++                        Bass.StreamFree(decodeStream);
+
+                         // Extremely short audio files do not play on some soundcards, resulting in nothing being heard in-game for some users.
+                         if (ms > 0 && ms < ms_threshold)
+diff --git a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
+index 1186674..1e6efac 100644
+--- a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
++++ b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
+@@ -46,7 +46,7 @@ public sealed partial class FrameStabilityContainer : Container, IHasReplayHandl
+
+         /// <summary>
+         /// When enabled, live gameplay inputs are mapped from capture timestamps onto beatmap time and dispatched
+-        /// by stepping the frame-stable clock to discrete press and release timestamps (1 ms grid).
++        /// by stepping the frame-stable clock to discrete press and release timestamps (sub-millisecond precision).
+         /// </summary>
+         public static volatile bool UseTimestampedInput;
+
+diff --git a/osu.Game/Rulesets/UI/RulesetInputManager.cs b/osu.Game/Rulesets/UI/RulesetInputManager.cs
+index 7e1c72a..424bdcf 100644
+--- a/osu.Game/Rulesets/UI/RulesetInputManager.cs
++++ b/osu.Game/Rulesets/UI/RulesetInputManager.cs
+@@ -276,11 +276,9 @@ void IFrameStableInputQueue.ResolvePendingTimestamps(ITimestampClockMapper clock
+                         ? Math.Min(mappedTime, rawTarget)
+                         : frameTarget;
+
+-                    // Never rewind to a rounded press or release. If rounding puts it past the audio clock,
+-                    // keep it queued until the next frame reaches that millisecond.
+-                    entry.ResolvedTime = entry.IsDiscrete
+-                        ? Math.Max(Math.Ceiling(minTime), Math.Round(mapped))
+-                        : Math.Max(minTime, mapped);
++                    // Keep the fractional beatmap time for presses and releases. An event received
++                    // late may run at the current clock but must never rewind a previous input.
++                    entry.ResolvedTime = Math.Max(minTime, mapped);
+                     entry.IsResolved = true;
+                     pendingParentInputs[i] = entry;
+                 }
+@@ -291,7 +289,7 @@ void IFrameStableInputQueue.ResolvePendingTimestamps(ITimestampClockMapper clock
+                 frameTarget = Math.Max(frameTarget, Math.Min(rawTarget, entry.ResolvedTime));
+             }
+
+-            // Keep movement ahead of a following press that rounded down to the same millisecond.
++            // Keep movement ahead of a following press with an earlier capture timestamp.
+             for (int i = pendingParentInputs.Count - 2; i >= 0; i--)
+             {
+                 var entry = pendingParentInputs[i];

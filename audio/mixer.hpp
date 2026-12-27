@@ -1,0 +1,240 @@
+// MIT. Stereo float mixer. Positions and rates are in source frames.
+#pragma once
+#include "decoder.hpp"
+#include <SDL3/SDL.h>
+#include <SoundTouch.h>
+#include <map>
+#include <numbers>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <complex>
+
+namespace audio {
+constexpr int hz = 48000, block = 512, pause_bit = 0x20000, loop_bit = 4;
+constexpr double pi = std::numbers::pi;
+inline double now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// A playout anchor describes one span of the queued audio, including its speed at mix time.
+// This keeps a seek, rate change or callback boundary from moving the reported clock early.
+struct Anchor {
+    double start = 0, pos = 0, step = 0;
+    int count = 0;
+    double position(double t) const {
+        return pos + step * std::clamp((t - start) * hz, 0., double(count));
+    }
+};
+
+struct Voice {
+    std::shared_ptr<Clip> clip;
+    void (*onFree)(int, int, int, void *) = nullptr;
+    void *user = nullptr;
+    int syncId = 0;
+    int mixer = 0, flags = 0, mixFlags = pause_bit, bytes = 2;
+    bool sample = false, ended = false, reverse = false, pending = false;
+    double pos = 0, restart = 0, freq = 1, tempo = 1, requested = 0, endTime = 0;
+    float volume = 1, pan = 0;
+    std::array<Anchor, 32> history{};
+    unsigned head = 0, used = 0;
+    std::unique_ptr<soundtouch::SoundTouch> stretch;
+    double feed = 0;
+    bool drained = false;
+    int stride() const { return bytes * clip->channels; }
+    bool active() const { return mixer && !(mixFlags & pause_bit) && !ended; }
+
+    double audible(double t) const {
+        if (!used || sample) return pos;
+        for (unsigned n = 1; n <= used; ++n) {
+            const auto &a = history[(head - n) % history.size()];
+            if (t >= a.start || n == used) return std::clamp(a.position(t), 0., double(clip->frames()));
+        }
+        return pos;
+    }
+    void resetStretch() {
+        if (stretch) stretch->clear();
+        feed = pos;
+        drained = false;
+    }
+    void seek(double value) {
+        pos = std::clamp(value, 0., double(clip->frames()));
+        ended = false;
+        used = 0;
+        resetStretch();
+    }
+    void setTempo(double value) {
+        if (value == tempo) return;
+        tempo = value;
+        if (tempo != 1 && !stretch) {
+            stretch = std::make_unique<soundtouch::SoundTouch>();
+            stretch->setSampleRate(hz);
+            stretch->setChannels(2);
+            stretch->setSetting(SETTING_USE_QUICKSEEK, 1);
+            stretch->setSetting(SETTING_SEQUENCE_MS, 30);
+            stretch->setSetting(SETTING_OVERLAP_MS, 4);
+        }
+        resetStretch();
+        if (stretch) stretch->setTempo(tempo);
+    }
+
+    void read(float *dst, int n, double &cursor, double step) const {
+        for (int i = 0; i < n; ++i, cursor += step) {
+            double at = std::clamp(cursor, 0., double(clip->frames() - 1));
+            int64_t index = int64_t(at), next = std::min(index + 1, clip->frames() - 1);
+            for (int ch = 0; ch < 2; ++ch) {
+                float a = clip->at(index, ch), b = clip->at(next, ch);
+                *dst++ = a + (b - a) * float(at - index);
+            }
+        }
+    }
+
+    void render(float *bus, int n, double start) {
+        float left = volume * (1 - std::max(0.f, pan)), right = volume * (1 + std::min(0.f, pan));
+        double step = (reverse ? -1 : 1) * freq * clip->rate / hz;
+        float pcm[block * 2];
+        while (n > 0) {
+            double remain = reverse ? pos : clip->frames() - pos;
+            int count = int(std::min(double(n), std::ceil(std::max(0., remain) / (std::abs(step) * tempo))));
+            if (count > 0) {
+                if (!sample) {
+                    history[head++ % history.size()] = {start, pos, step * tempo, count};
+                    used = std::min<unsigned>(used + 1, history.size());
+                }
+                if (tempo == 1) read(pcm, count, pos, step);
+                else {
+                    float input[block * 2];
+                    while (stretch->numSamples() < unsigned(count) && !drained) {
+                        double available = reverse ? feed : clip->frames() - feed;
+                        int take = int(std::min(double(block), std::ceil(std::max(0., available) / std::abs(step))));
+                        if (!take) {
+                            stretch->flush();
+                            drained = true;
+                        } else {
+                            read(input, take, feed, step);
+                            stretch->putSamples(input, take);
+                        }
+                    }
+                    int produced = stretch->receiveSamples(pcm, count);
+                    std::fill(pcm + 2 * produced, pcm + 2 * count, 0.f);
+                    pos += count * step * tempo;
+                }
+                for (int i = 0; i < count; ++i) {
+                    *bus++ += pcm[2 * i] * left;
+                    *bus++ += pcm[2 * i + 1] * right;
+                }
+                start += count / double(hz);
+                n -= count;
+            }
+            if (reverse ? pos <= 0 : pos >= clip->frames()) {
+                if (flags & loop_bit) {
+                    pos = reverse ? double(clip->frames()) : std::clamp(restart, 0., double(clip->frames() - 1));
+                    resetStretch();
+                } else {
+                    pos = reverse ? 0 : clip->frames();
+                    ended = true;
+                    endTime = start;
+                    break;
+                }
+            }
+        }
+    }
+};
+
+// Low/high-pass biquads for gameplay transitions and modulated menu effects.
+struct Effect {
+    int id, type, priority;
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, phase = 0;
+    double z1[2]{}, z2[2]{};
+    float dry = 0.5f, wet = 0.5f;
+    std::array<float, 4096> delay{};
+    unsigned cursor = 0;
+    void filter(bool high, double cutoff, double q) {
+        double omega = 2 * pi * std::clamp(cutoff, 1., hz * .49) / hz;
+        double c = std::cos(omega), alpha = std::sin(omega) / (2 * std::max(q, .01));
+        b0 = b2 = (1 + (high ? c : -c)) / (2 * (1 + alpha));
+        b1 = (high ? -2 : 2) * b0;
+        a1 = -2 * c / (1 + alpha);
+        a2 = (1 - alpha) / (1 + alpha);
+    }
+    void process(float *data, int n) {
+        for (int i = 0; i < n; ++i) {
+            double lfo = 0;
+            if (type != 65555) {
+                phase += 2 * pi * (type == 65545 ? 2 : 0.8) / hz;
+                lfo = .5 + .5 * std::sin(phase);
+                if (type == 65545 && i % 16 == 0) filter(false, 350 + 2200 * lfo, 3);
+            }
+            for (int ch = 0; ch < 2; ++ch) {
+                double x = *data, y;
+                if (type == 65549) {
+                    y = delay[(cursor - 2 * unsigned(670 + lfo * 240)) % delay.size()];
+                    delay[cursor++ % delay.size()] = float(x);
+                } else if (type == 65547) {
+                    double k = .1 + .85 * lfo;
+                    y = z1[ch] - k * x;
+                    z1[ch] = x + k * y;
+                } else {
+                    y = b0 * x + z1[ch];
+                    z1[ch] = b1 * x - a1 * y + z2[ch];
+                    z2[ch] = b2 * x - a2 * y;
+                }
+                *data++ = float(type == 65555 ? y : dry * x + wet * y);
+            }
+        }
+    }
+};
+
+struct Bus {
+    std::vector<int> members;
+    std::vector<Effect> effects;
+};
+
+inline std::mutex gate;
+inline std::map<int, Voice> voices;
+inline std::map<int, Bus> buses;
+inline std::map<int, std::shared_ptr<Clip>> samples;
+inline std::atomic<double> period{0}, latency{0};
+inline std::atomic<float> cpu{0};
+inline std::atomic<uint64_t> callbacks{0}, hits{0}, spaced{0};
+
+// Start the first new hitsound at the earliest writable sample. Preserve sub-buffer
+// intervals for other requests without imposing a fixed extra block of latency.
+inline void mix(float *out, int frames, double start) {
+    std::lock_guard lock(gate);
+    double first = INFINITY;
+    for (auto &[id, bus] : buses)
+        for (int key : bus.members) {
+            auto &v = voices.at(key);
+            if (v.pending && v.active()) first = std::min(first, v.requested);
+        }
+    float temp[2 * block];
+    for (int offset = 0; offset < frames; offset += block) {
+        int n = std::min(block, frames - offset);
+        std::fill_n(out, n * 2, 0.f);
+        for (auto &[id, bus] : buses) {
+            if (bus.members.empty()) continue;
+            std::fill_n(temp, n * 2, 0.f);
+            for (int key : bus.members) {
+                auto &v = voices.at(key);
+                if (!v.active()) continue;
+                int skip = 0;
+                if (v.pending) {
+                    skip = int(std::round(std::clamp((v.requested - first) * hz, 0., double(frames - 1)))) - offset;
+                    if (skip >= n) continue;
+                    skip = std::max(0, skip);
+                    v.pending = false;
+                    ++hits;
+                    if (skip || offset) ++spaced;
+                }
+                v.render(temp + 2 * skip, n - skip, start + (offset + skip) / double(hz));
+            }
+            for (auto &effect : bus.effects) effect.process(temp, n);
+            for (int i = 0; i < n * 2; ++i) out[i] += temp[i];
+        }
+        for (int i = 0; i < n * 2; ++i)
+            out[i] = std::isfinite(out[i]) ? std::clamp(out[i], -1.f, 1.f) : 0.f;
+        out += 2 * n;
+    }
+}
+}

@@ -1,6 +1,14 @@
 # Linux presentation modes
 
-This fork adds a per-process preference for the SDL_GPU Vulkan renderer. It works without an overlay. Use **Unlimited** in the game's frame limiter for comparisons. The VSync and VSync VRR settings still take precedence.
+This fork adds a per-process preference for the SDL_GPU Vulkan renderer. It works without an overlay. Use **Basically unlimited** for a 1,000 FPS ceiling or **Uncapped** to let draw and update clocks run freely. The VSync and VSync VRR settings still take precedence.
+
+## Frame limiter and timing
+
+Select **Settings → Graphics → Frame limiter → Uncapped**. The frame limiter shortcut includes the new option. Multithreaded input stays at its normal rate and the window can present multiple frames between input ticks. A zero draw or update limit in the diagnostics means throttling is disabled. Background limits still apply. Uncapping increases CPU and GPU load and power consumption.
+
+**Use timestamped gameplay input** preserves fractions of a millisecond on the live path. The stable input queue still respects event order and clock discontinuities. The legacy score encoder continues to store integer milliseconds, so exported legacy replays may lose sub-millisecond precision. The Linux song clock gradually corrects small drift by up to 1% of the current rate. Seeks still resynchronise directly.
+
+The custom package includes an experimental [SDL3 and FFmpeg backend](audio/README.md) with output latency estimation and hitsound scheduling. Look for `Audio output initialised SDL3/FFmpeg` in the runtime log and `[AudioTiming]` next to the frame summaries. The estimated latency is not a hardware loopback measurement.
 
 ## Run the AppImage
 
@@ -58,23 +66,35 @@ All durations are elapsed wall time. Worker threads run concurrently and the win
 
 ## Build from this fork
 
-Use Linux x86_64, Git, the .NET 10 SDK, Bash, GNU coreutils, sed, and squashfs-tools with Zstandard support. Download the original Linux x86_64 AppImage from [shavitush's 2026.1223.1-lazer-fast release](https://github.com/shavitush/lazer-but-fast/releases/tag/2026.1223.1-lazer-fast). Keep that file unmodified. Run the following commands from the root of this fork, adjusting the path to the original AppImage as needed.
+Use a fresh scratch directory on Linux x86_64. Install Git, the .NET 10 SDK, Bash, GNU coreutils, sed, squashfs-tools with Zstandard, curl, xz, make, g++ with C++20 support, pkg-config, SDL3 and SoundTouch development files. The decoder tests also require the ffmpeg command. Start in the root of this fork with the original [2026.1223.1-lazer-fast AppImage](https://github.com/shavitush/lazer-but-fast/releases/tag/2026.1223.1-lazer-fast).
 
 ```bash
-set -e
+set -eu
 base="$HOME/Downloads/lazer-but-fast-x86_64.AppImage"
-mkdir -p dist
-git clone --filter=blob:none --no-checkout https://github.com/ppy/osu-framework.git dist/framework
-git -C dist/framework checkout --detach 5b63f685ccf45aaecb2bbd89d49f702ac2ffe022
-git -C dist/framework am "$PWD"/patches/osu-framework/*.patch
+mkdir dist
+git clone --filter=blob:none --no-checkout https://github.com/ppy/osu-framework.git dist/fw
+git -C dist/fw checkout --detach 5b63f685ccf45aaecb2bbd89d49f702ac2ffe022
+git -C dist/fw am "$PWD"/patches/osu-framework/*.patch
+git clone --filter=blob:none --no-checkout https://github.com/ppy/osu.git dist/game
+git -C dist/game checkout --detach fbbb469a0f91864804a1bd2b1f39a03b020a8add
+git -C dist/game am "$PWD"/patches/osu/*.patch
+(cd dist && ../tools/prepare-game-linux.sh "$base")
+audio/build.sh dist/audio
+audio/test.sh dist/audio
 (
-    cd dist/framework
-    dotnet test osu.Framework.Tests/osu.Framework.Tests.csproj -c Release \
-        -p:ContinuousIntegrationBuild=true \
-        --filter 'FullyQualifiedName~FrameTimingsTest|FullyQualifiedName~SdlGpuPresentModeTest|FullyQualifiedName~Graphics.RendererTest|FullyQualifiedName~TestSdlGpuShaderStageLinkage'
+    cd dist/fw
+    project=osu.Framework.Tests/osu.Framework.Tests.csproj
+    dotnet build "$project" -c Release -p:ContinuousIntegrationBuild=true
+    out=osu.Framework.Tests/bin/Release/net10.0
+    cp ../audio/liblazeraudio.so ../audio/libSoundTouch.so.2 "$out"
+    cp ../base/usr/bin/libSDL3.so "$out/libSDL3.so.0"
+    SDL_AUDIO_DRIVER=dummy dotnet test "$project" -c Release --no-build \
+        --filter 'FullyQualifiedName~FrameLimitsTest|FullyQualifiedName~InterpolatingFramedClockTest|FullyQualifiedName~FrameTimingsTest|FullyQualifiedName~SdlGpuPresentModeTest|FullyQualifiedName~Graphics.RendererTest|FullyQualifiedName~TestSdlGpuShaderStageLinkage|FullyQualifiedName~TrackBassTest|FullyQualifiedName~SampleBassTest|FullyQualifiedName~BassAudioMixerTest|FullyQualifiedName~SampleBassInitTest'
 )
-tools/package-linux.sh "$base" dist/framework/osu.Framework/bin/Release/net10.0 \
-    dist/lazer-but-fast-immediate-x86_64.AppImage
+(cd dist/game && dotnet build osu.Game/osu.Game.csproj -c Release -p:ContinuousIntegrationBuild=true)
+tools/package-linux.sh "$base" dist/fw/osu.Framework/bin/Release/net10.0 \
+    dist/game/osu.Game/bin/Release/net10.0 dist/audio \
+    dist/lazer-but-fast-immediate-x86_64.AppImage --diagnostics
 ```
 
-The script verifies the upstream SHA-256, preserves the AppImage runtime, game binaries, native libraries and licenses, replaces the compiled framework with its matching symbols and XML documentation, and updates the launcher and desktop name. It verifies the embedded framework against the build output. The resulting AppImage is an unofficial build.
+The preparation helper modifies the scratch game project to reference the patched framework and the matching resource assembly from the original client. The packaging helper checks the release hash, replaces the game and framework assemblies, swaps the native audio libraries, preserves the upstream SDL build and verifies the embedded binaries. Build on a system with a compatible glibc and libstdc++ baseline for the target machine.

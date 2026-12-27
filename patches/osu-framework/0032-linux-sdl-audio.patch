@@ -1,0 +1,250 @@
+From 76f216ec9f04fdc027563f58c9c512bb13de7e48 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:25:51 +0300
+Subject: [PATCH] Route Linux audio through a bundled SDL and FFmpeg backend
+ with output timing
+
+---
+ osu.Framework/Audio/AudioManager.cs           | 11 ++++-
+ .../Audio/Sample/SampleChannelBass.cs         |  7 +++
+ osu.Framework/Audio/SdlAudio.cs               | 47 +++++++++++++++++++
+ osu.Framework/Audio/Track/TrackBass.cs        | 19 ++++++++
+ osu.Framework/Audio/Track/Waveform.cs         |  6 +--
+ osu.Framework/Platform/GameHost.cs            |  2 +
+ osu.Framework/Threading/AudioThread.cs        |  8 +++-
+ 7 files changed, 94 insertions(+), 6 deletions(-)
+ create mode 100644 osu.Framework/Audio/SdlAudio.cs
+
+diff --git a/osu.Framework/Audio/AudioManager.cs b/osu.Framework/Audio/AudioManager.cs
+index 4482226..4815283 100644
+--- a/osu.Framework/Audio/AudioManager.cs
++++ b/osu.Framework/Audio/AudioManager.cs
+@@ -352,7 +352,7 @@ private void initCurrentDevice()
+             // try using the system default if there is any device present.
+             // mobiles are an exception as the built-in speakers may not be provided as an audio device name,
+             // but they are still provided by BASS under the internal device name "Default".
+-            if ((audioDeviceNames.Count > 0 || RuntimeInfo.IsMobile) && trySetDevice(bass_default_device)) return;
++            if ((SdlAudio.Enabled || audioDeviceNames.Count > 0 || RuntimeInfo.IsMobile) && trySetDevice(bass_default_device)) return;
+
+             // no audio devices can be used, so try using Bass-provided "No sound" device as last resort.
+             trySetDevice(Bass.NoSoundDevice);
+@@ -390,6 +390,13 @@ bool trySetDevice(int deviceId)
+         /// <param name="device">The device to initialise.</param>
+         protected virtual bool InitBass(int device)
+         {
++            if (SdlAudio.Enabled)
++            {
++                bool started = thread.InitDevice(device, false);
++                Logger.Log($"Audio output {(started ? "initialised" : "failed")} {SdlAudio.Report}", level: started ? LogLevel.Verbose : LogLevel.Important);
++                return started;
++            }
++
+             if (int.TryParse(Environment.GetEnvironmentVariable("OSU_TEMP_TESTING_BASS_CONFIG_DEV_PERIOD"), out int devicePeriod))
+             {
+                 Logger.Log(
+@@ -546,7 +553,7 @@ protected virtual bool CheckForDeviceChanges(ImmutableArray<DeviceInfo> previous
+
+                 Bass.GetDeviceInfo(i, out var info);
+
+-                if (info.IsEnabled != prevInfo.IsEnabled)
++                if ((SdlAudio.Enabled && info.Name != prevInfo.Name) || info.IsEnabled != prevInfo.IsEnabled)
+                     return true;
+
+                 if (info.IsDefault != prevInfo.IsDefault)
+diff --git a/osu.Framework/Audio/Sample/SampleChannelBass.cs b/osu.Framework/Audio/Sample/SampleChannelBass.cs
+index 38d9387..cf67a74 100644
+--- a/osu.Framework/Audio/Sample/SampleChannelBass.cs
++++ b/osu.Framework/Audio/Sample/SampleChannelBass.cs
+@@ -2,6 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+
+ using System;
++using System.Diagnostics;
+ using ManagedBass;
+ using osu.Framework.Audio.Mixing.Bass;
+ using osu.Framework.Audio.Track;
+@@ -126,11 +127,17 @@ public override void Play()
+             // Pin Playing and IsAlive to true so that the channel isn't killed by the next update. This is only reset after playback is started.
+             enqueuedPlaybackStart = true;
+
++            // Retain the request time across the hop from the update thread to the audio thread.
++            long timestamp = SdlAudio.Enabled ? (SdlAudio.InputTimestamp > 0 ? SdlAudio.InputTimestamp : Stopwatch.GetTimestamp()) : 0;
++
+             // Bring this channel alive, allowing it to receive updates.
+             base.Play();
+
+             EnqueueAction(() =>
+             {
++                if (timestamp > 0 && hasChannel)
++                    SdlAudio.Schedule(channel, Stopwatch.GetElapsedTime(timestamp).TotalSeconds);
++
+                 if (playInternal())
+                     playing = true;
+
+diff --git a/osu.Framework/Audio/SdlAudio.cs b/osu.Framework/Audio/SdlAudio.cs
+new file mode 100644
+index 0000000..130e627
+--- /dev/null
++++ b/osu.Framework/Audio/SdlAudio.cs
+@@ -0,0 +1,47 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.IO;
++using System.Runtime.InteropServices;
++using ManagedBass;
++using ManagedBass.Mix;
++
++namespace osu.Framework.Audio
++{
++    /// <summary>
++    /// The Linux package ships a standalone SDL3 mixer behind the existing managed interop signatures.
++    /// The same resolver covers waveform analysis and the game's editor format checks.
++    /// </summary>
++    public static class SdlAudio
++    {
++        private const string library = "liblazeraudio.so";
++        private static readonly string path = Path.Combine(AppContext.BaseDirectory, library);
++        public static readonly bool Enabled = OperatingSystem.IsLinux() && File.Exists(path);
++
++        private static readonly Lazy<IntPtr> backend = new Lazy<IntPtr>(() =>
++        {
++            IntPtr handle = NativeLibrary.Load(path);
++            NativeLibrary.SetDllImportResolver(typeof(Bass).Assembly, (name, _, _) => name == "bass" ? handle : IntPtr.Zero);
++            NativeLibrary.SetDllImportResolver(typeof(BassMix).Assembly, (name, _, _) => name == "bassmix" ? handle : IntPtr.Zero);
++            return handle;
++        });
++
++        internal static void Initialise() => _ = backend.Value;
++
++        /// <summary>Capture time of the live press or release currently being dispatched.</summary>
++        [ThreadStatic]
++        public static long InputTimestamp;
++
++        [DllImport(library, EntryPoint = "LazerSchedule")]
++        internal static extern void Schedule(int channel, double secondsSinceCapture);
++
++        [DllImport(library, EntryPoint = "LazerTrackState")]
++        internal static extern int TrackState(int channel, double restartMilliseconds);
++
++        [DllImport(library, EntryPoint = "LazerAudioReport")]
++        private static extern IntPtr getReport();
++
++        internal static string? Report => Marshal.PtrToStringUTF8(getReport());
++    }
++}
+diff --git a/osu.Framework/Audio/Track/TrackBass.cs b/osu.Framework/Audio/Track/TrackBass.cs
+index 6c358ea..80b40e8 100644
+--- a/osu.Framework/Audio/Track/TrackBass.cs
++++ b/osu.Framework/Audio/Track/TrackBass.cs
+@@ -174,6 +174,13 @@ private int prepareStream(Stream data, bool quick)
+
+             bitrate = (int)Math.Round(Bass.ChannelGetAttribute(stream, ChannelAttribute.Bitrate));
+
++            if (SdlAudio.Enabled)
++            {
++                // One SDL voice implements pitch, reverse and pitch-preserving tempo.
++                tempoAdjustStream = stream;
++                return stream;
++            }
++
+             if (!Preview)
+             {
+                 // We assign the BassFlags.Decode streams to the device "bass_nodevice" to prevent them from getting
+@@ -228,6 +235,15 @@ protected override void UpdateState()
+         {
+             base.UpdateState();
+
++            // Dispatch completion on the framework audio thread, never the device callback.
++            if (SdlAudio.Enabled && isPlayed && !hasCompleted && SdlAudio.TrackState(activeStream, RestartPoint) != 0)
++            {
++                updateCurrentTime();
++                isRunning = isPlayed = false;
++                hasCompleted = true;
++                RaiseCompleted();
++            }
++
+             bool running = isRunningState(bassMixer.ChannelIsActive(this));
+
+             // because device validity check isn't done frequently, when switching to "No sound" device,
+@@ -395,6 +411,9 @@ internal override void OnStateChanged()
+
+         private void initializeSyncs()
+         {
++            if (SdlAudio.Enabled)
++                return;
++
+             Debug.Assert(stopCallback == null
+                          && stopSync == null
+                          && endCallback == null
+diff --git a/osu.Framework/Audio/Track/Waveform.cs b/osu.Framework/Audio/Track/Waveform.cs
+index a690b29..d7d6a14 100644
+--- a/osu.Framework/Audio/Track/Waveform.cs
++++ b/osu.Framework/Audio/Track/Waveform.cs
+@@ -93,7 +93,7 @@ public Waveform(Stream? data)
+                 // for the time being, this code cannot run if there is no bass device available.
+                 if (Bass.CurrentDevice < 0)
+                 {
+-                    Logger.Log("Failed to read waveform as no bass device is available.");
++                    Logger.Log("Failed to read waveform as no audio device is available.");
+                     return;
+                 }
+
+@@ -165,7 +165,7 @@ public Waveform(Stream? data)
+                             // samplesPerPoint assumes this interleaving behaviour
+                             var point = new Point();
+
+-                            for (int j = i; j < i + samplesPerPoint; j += info.Channels)
++                            for (int j = i; j < Math.Min(i + samplesPerPoint, samplesRead); j += info.Channels)
+                             {
+                                 // Find the maximum amplitude for each channel in the point
+                                 point.AmplitudeLeft = Math.Max(point.AmplitudeLeft, Math.Abs(sampleBuffer[j]));
+@@ -244,7 +244,7 @@ public Waveform(Stream? data)
+                 }
+             }, token);
+
+-            void logBassError(string reason) => Logger.Log($"BASS failure while reading waveform: {reason} ({Bass.LastError})");
++            void logBassError(string reason) => Logger.Log($"Audio failure while reading waveform: {reason} ({Bass.LastError})");
+         }
+
+         private float computeIntensity(ChannelInfo info, float[] bins, float startFrequency, float endFrequency)
+diff --git a/osu.Framework/Platform/GameHost.cs b/osu.Framework/Platform/GameHost.cs
+index 73ee88b..707e0c5 100644
+--- a/osu.Framework/Platform/GameHost.cs
++++ b/osu.Framework/Platform/GameHost.cs
+@@ -1267,6 +1267,8 @@ private void windowUpdate()
+                         $"update_limit={UpdateThread.Clock.MaximumUpdateHz:F0} draw_limit={DrawThread.Clock.MaximumUpdateHz:F0} input_limit={InputThread.Clock.MaximumUpdateHz:F0} " +
+                         $"refresh_hz={Window.CurrentDisplayMode.Value.RefreshRate:F2} size={Window.ClientSize.Width}x{Window.ClientSize.Height}");
+                     Logger.Log($"{config} {frameTimings.TakeReport(now)}", LoggingTarget.Performance, outputToListeners: false);
++                    if (Audio.SdlAudio.Enabled)
++                        Logger.Log($"[AudioTiming] {Audio.SdlAudio.Report}", LoggingTarget.Performance, outputToListeners: false);
+                 }
+             }
+
+diff --git a/osu.Framework/Threading/AudioThread.cs b/osu.Framework/Threading/AudioThread.cs
+index abf6333..8ce70fd 100644
+--- a/osu.Framework/Threading/AudioThread.cs
++++ b/osu.Framework/Threading/AudioThread.cs
+@@ -49,7 +49,7 @@ internal sealed override void MakeCurrent()
+
+         private static readonly HashSet<int> initialised_devices = new HashSet<int>();
+
+-        private static readonly GlobalStatistic<double> cpu_usage = GlobalStatistics.Get<double>("Audio", "Bass CPU%");
++        private static readonly GlobalStatistic<double> cpu_usage = GlobalStatistics.Get<double>("Audio", "Audio CPU%");
+
+         private long frameCount;
+
+@@ -176,6 +176,12 @@ internal void FreeDevice(int deviceId)
+         /// </summary>
+         internal static void PreloadBass()
+         {
++            if (SdlAudio.Enabled)
++            {
++                SdlAudio.Initialise();
++                return;
++            }
++
+             if (RuntimeInfo.OS == RuntimeInfo.Platform.Linux)
+             {
+                 // required for the time being to address libbass_fx.so load failures (see https://github.com/ppy/osu/issues/2852)

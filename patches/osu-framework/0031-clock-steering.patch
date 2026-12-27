@@ -1,0 +1,66 @@
+From 6b8aeb7ef28f04e6f9d77bc30cf898e906ed0f22 Mon Sep 17 00:00:00 2001
+From: sunmalice <sunmalice@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:10:27 +0300
+Subject: [PATCH] Allow bounded drift correction for interpolated music clocks
+
+---
+ .../Clocks/InterpolatingFramedClockTest.cs      |  9 +++++++++
+ .../Timing/InterpolatingFramedClock.cs          | 17 +++++++++++++++--
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/osu.Framework.Tests/Clocks/InterpolatingFramedClockTest.cs b/osu.Framework.Tests/Clocks/InterpolatingFramedClockTest.cs
+index f78dbda..12b4404 100644
+--- a/osu.Framework.Tests/Clocks/InterpolatingFramedClockTest.cs
++++ b/osu.Framework.Tests/Clocks/InterpolatingFramedClockTest.cs
+@@ -15,6 +15,15 @@ public class InterpolatingFramedClockTest
+         private TestClock source = null!;
+         private InterpolatingFramedClock interpolating = null!;
+
++        [TestCase(500, 101.01)]
++        [TestCase(10, 100.99)]
++        [TestCase(101, 101)]
++        public void TestBoundedSongClockSteering(double observed, double expected)
++        {
++            double actual = InterpolatingFramedClock.Steer(101, observed, 1, 1, 45, 0.01);
++            Assert.That(actual, Is.EqualTo(expected).Within(1e-8));
++        }
++
+         [SetUp]
+         public void SetUp()
+         {
+diff --git a/osu.Framework/Timing/InterpolatingFramedClock.cs b/osu.Framework/Timing/InterpolatingFramedClock.cs
+index 21ea861..0584e58 100644
+--- a/osu.Framework/Timing/InterpolatingFramedClock.cs
++++ b/osu.Framework/Timing/InterpolatingFramedClock.cs
+@@ -45,6 +45,19 @@ public sealed class InterpolatingFramedClock : IFrameBasedClock, ISourceChangeab
+         /// </remarks>
+         public double DriftRecoveryHalfLife { get; set; } = 50;
+
++        /// <summary>Maximum fractional speed change for drift recovery. Discontinuities still resynchronise immediately.</summary>
++        public double MaximumRateCorrection { get; set; } = double.PositiveInfinity;
++
++        internal static double Steer(double predicted, double observed, double elapsed, double rate, double halfLife, double correction)
++        {
++            double damped = Interpolation.DampContinuously(predicted, observed, halfLife, elapsed);
++            if (!double.IsFinite(correction))
++                return damped;
++
++            double limit = Math.Abs(rate * elapsed) * Math.Max(0, correction);
++            return predicted + Math.Clamp(damped - predicted, -limit, limit);
++        }
++
+         /// <summary>
+         /// Whether interpolation was applied at the last processed frame.
+         /// </summary>
+@@ -132,9 +145,9 @@ public void ProcessFrame()
+                     // If we differ from the current time of the source, gradually approach the ground truth.
+                     //
+                     // The remaining error halves every half-life ms.
+-                    currentTime = Interpolation.DampContinuously(currentTime, framedSourceClock.CurrentTime, DriftRecoveryHalfLife, realtimeClock.ElapsedFrameTime);
++                    currentTime = Steer(currentTime, framedSourceClock.CurrentTime, realtimeClock.ElapsedFrameTime, Rate, DriftRecoveryHalfLife, MaximumRateCorrection);
+
+-                    bool withinAllowableError = Math.Abs(framedSourceClock.CurrentTime - currentTime) <= AllowableErrorMilliseconds * Rate;
++                    bool withinAllowableError = Math.Abs(framedSourceClock.CurrentTime - currentTime) <= AllowableErrorMilliseconds * Math.Abs(Rate);
+
+                     if (!withinAllowableError)
+                     {

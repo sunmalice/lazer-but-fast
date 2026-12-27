@@ -1,0 +1,82 @@
+// MIT. Deterministic buffer tests. No audio device or game profile required.
+#include "bridge.cpp"
+#include <cassert>
+#include <fstream>
+#include <iostream>
+
+static std::shared_ptr<Clip> impulse() {
+    auto pcm = std::make_shared<Clip>();
+    pcm->rate = hz;
+    pcm->channels = 1;
+    pcm->pcm.resize(hz);
+    pcm->pcm[0] = .25f;
+    return pcm;
+}
+
+int main(int argc, char **argv) {
+    // Decode test tones supplied by test.sh through the same memory path as samples.
+    for (int i = 1; i < argc; ++i) {
+        std::ifstream file(argv[i], std::ios::binary);
+        std::vector<uint8_t> data(std::istreambuf_iterator<char>(file), {});
+        int id = decode({data.data(), int64_t(data.size())}, false, 256);
+        assert(id && voice(id)->clip->rate == hz);
+        assert(std::abs(voice(id)->clip->frames() - hz) < 1200);
+        float fft[512]{};
+        assert(BASS_ChannelGetData(id,fft,int(0x80000002u)) > 0);
+        assert(std::abs(std::max_element(fft,fft+512) - fft - 16) <= 1);
+        assert(BASS_StreamFree(id));
+    }
+    const uint8_t invalid[]{0, 0, 0, 0};
+    assert(!decode({invalid, sizeof invalid}, false, 0));
+
+    auto pcm = impulse();
+    int bus = BASS_Mixer_StreamCreate(hz, 2, 0);
+    int a = addVoice(pcm, true, 0), b = addVoice(pcm, true, 0);
+    BASS_Mixer_StreamAddChannel(bus, a, 0);
+    BASS_Mixer_StreamAddChannel(bus, b, 0);
+    voice(a)->pending = voice(b)->pending = true;
+    voice(a)->requested = 1;
+    voice(b)->requested = 1.000375;
+    float out[block * 2]{};
+    mix(out,128,2);
+    assert(out[0] == .25f && out[1] == .25f && out[36] == .25f && out[37] == .25f);
+    assert(hits == 2 && spaced == 1);
+    BASS_StreamFree(a);
+    BASS_StreamFree(b);
+
+    int id = addVoice(pcm, false, 0);
+    auto &track = *voice(id);
+    BASS_Mixer_StreamAddChannel(bus, id, 0);
+    mix(out, 240, 2.005);
+    assert(track.audible(2.003) == 0);
+    assert(std::abs(track.audible(2.0075) - 120) < .001);
+    assert(track.audible(2.015) == 240);
+    assert(!BASS_ChannelSetPosition(id,hz * 2,0));
+    assert(BASS_ChannelSetPosition(id, hz,0));
+    assert(track.audible(2.008) == hz/2);
+    track.setTempo(1.5);
+    mix(out, 240, 3.);
+    assert(track.pos == hz/2 + 360);
+    track.setTempo(1);
+    track.reverse = true;
+    track.freq = .5;
+    mix(out, 240, 4.);
+    assert(track.pos == hz/2 + 240);
+    track.reverse = false;
+    track.freq = 1;
+    track.seek(hz-2);
+    track.flags |= loop_bit;
+    track.restart = 100;
+    mix(out, 8, 5.);
+    assert(track.pos == 106 && !track.ended);
+    track.seek(0);
+    int fx = BASS_ChannelSetFX(bus,65555,0);
+    struct { int type; float cutoff,gain,width,q; } low{0,800,0,0,.7f};
+    assert(BASS_FXSetParameters(fx,&low));
+    mix(out,128,6.);
+    assert(out[0] > 0 && out[0] < .25f && out[2] > 0);
+    BASS_ChannelRemoveFX(bus, fx);
+    BASS_StreamFree(id);
+    BASS_StreamFree(bus);
+    std::cout << "Passed decoding, FFT, invalid data, fractional scheduling, output clock, seek, tempo, reverse, loop and filter tests\n";
+}
